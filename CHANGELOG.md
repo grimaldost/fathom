@@ -39,6 +39,11 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 
 ### Changed
 
+- `docs/method/reflection-triage.md` is now a pointer to keel's reflection-triage template (T39a,
+  part of FATH-B37), which `keel show reflection-triage` prints. The copy it replaces had missed the
+  steps added to keel's template since 0.8.0 and still carried a sentence written for keel itself.
+  The file stays at its path and lists what this repository binds to the step. Documentation only.
+
 - The repository moves to the railform 0.4.0 release pin (`3e6f27f`, from `300d175`), made with
   `railform adopt`: the pin in `ci.yml`, the tag-watch caller and `.pre-commit-config.yaml`, the
   `gate` job's `runs-on` line and the `pre-commit` and `pre-push` hook wrappers, which now carry
