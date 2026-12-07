@@ -276,6 +276,14 @@ process, not change, and now sits in the published changelog. Held by policy D8 
 Releasing step 1 of CONTRIBUTING reads, in place of such sentences; the row displaces the
 changelog text.
 
+**FATH-B95 — Three surfaces still say smoke spends "a few cents".** *(S)*
+Smoke's worst case is $3.90 with retries since 0.14.0 (FATH-B88), and `CONTRIBUTING.md` and both
+READMEs state it, but `commands/smoke.md`, the MCP server (`mcp/fathom_server.py`, `mcp/README.md`)
+and the skill (`skills/fathom-eval/SKILL.md`, the authoring guide's command list) still say "a few
+cents". They were left in 0.14.0 because a change under `commands/`, `mcp/` or `skills/` needs the
+paid fresh-agent acceptance run before its release. Change: state smoke's worst case and
+`--max-run-usd` on those surfaces, in a release that runs that acceptance.
+
 ## Retire or fold
 
 Each candidate names its replacement.
@@ -315,6 +323,14 @@ current path so links into it still resolve. Keep what is specific to this repos
 `method-bindings.md`, the project items in `review-checklist.md` and `measured-terms.md`.
 *Progress:* `reflection-triage.md` is folded to a pointer (T39a, option (a) of the 2026-11-28 triage's
 owner decision 5); the row stays open for the other files.
+
+**FATH-B94 — Remove `--no-engine-boundary`.** *(S)*
+The flag and the MCP `no_engine_boundary` parameter have been accepted and ignored since 0.13.0, when
+FATH-B36 retired the check they skipped; 0.13.0 kept them "for one release", and 0.14.0 kept them
+again because removing them touches `commands/` and `mcp/`, which needs the paid fresh-agent
+acceptance run before the release. Replacement: none; the flag does nothing. Remove it from
+`fathom smoke`, `python -m fathom.smoke`, the MCP `smoke` tool, `commands/smoke.md` and their tests,
+in a release that runs that acceptance.
 
 ## Later
 
@@ -442,4 +458,4 @@ is the whole record.
 | FATH-B56 | Moot: FATH-B36 retired the `[tools] repo` invocation it described. | 0.13.0 |
 | FATH-B73 | Moot: FATH-B36 retired the strategy whose engine checks it described. | 0.13.0 |
 | FATH-B74 | Moot: FATH-B36 retired the strategy whose engine checkout it described. | 0.13.0 |
-| FATH-B88 | `fathom smoke` prints its worst case with retries and its spend and refuses a lower `--max-run-usd`; the acceptance harness prices one smoke run in its worst case, refuses a lower `--max-run-usd`, sums what the subjects spent and records `smoke_cost_usd` in `verdict.json`. | Unreleased |
+| FATH-B88 | `fathom smoke` prints its worst case with retries and its spend and refuses a lower `--max-run-usd`; the acceptance harness prices one smoke run in its worst case, refuses a lower `--max-run-usd`, sums what the subjects spent and records `smoke_cost_usd` in `verdict.json`. | 0.14.0 |
