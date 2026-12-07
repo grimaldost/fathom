@@ -18,6 +18,17 @@ versions are not part of this repository's history. Tags start at 0.8.0.
   attempts now live in two tables in `fathom.smoke`, which the spawn sites, the plan line and the
   refusal all read. The MCP `smoke` tool takes no ceiling. The acceptance harness is not changed in
   this entry: its ceiling and its sum of smoke spend follow.
+- The acceptance harness (`tools/agent_acceptance.py`) prices smoke and sums what it spent (T61a,
+  FATH-B88). Its worst case now counts one smoke run ($3.90) for each scenario allowed to spend, in
+  place of "plus cents", and says that each further smoke run the subject starts adds up to $3.90:
+  $13.40 for S2 at the default `--budget-usd 3`, $19.40 for the default run. A run that is not a dry
+  run prints that worst case before the first subject starts. `--max-run-usd USD` exits 3 before
+  any workspace is prepared, `--dry-run` included, when USD is below it (below the preflight's
+  $0.20 cap with `--preflight-only`). After the last subject the harness prints, and `report.md`
+  repeats, a `SPENT:` line: the subject sessions' summed `total_cost_usd`, how many sessions
+  reported one, and the smoke spend inside them. Each `verdict.json` carries a new top-level
+  `smoke_cost_usd`, the sum of the `SMOKE SPEND` lines in the session's shell and MCP `smoke`
+  results (`null` when none printed a figure); the key is additive.
 
 ### Fixed
 
