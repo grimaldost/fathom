@@ -1825,6 +1825,191 @@ class DryRunTests(unittest.TestCase):
         code, _, _ = self._main()
         self.assertEqual(code, acc.EXIT_USAGE)
 
+    def test_a_ceiling_below_the_worst_case_is_refused_before_the_plan(self) -> None:
+        """T61a: --max-run-usd binds the worst case spend_summary states, smoke included,
+        and the refusal comes before any workspace is prepared."""
+        code, text, err = self._main("--scenarios", "S2", "--max-run-usd", "0.01")
+        self.assertEqual(code, acc.EXIT_USAGE, text + err)
+        self.assertIn(
+            "error: --max-run-usd $0.01 is below this selection's worst case of about $13.40; "
+            "nothing was started",
+            err,
+        )
+        self.assertNotIn("Worst case for this selection", text)
+        self.assertNotIn("Run ", text)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(self.workspaces.exists() and any(self.workspaces.iterdir()))
+
+    def test_a_ceiling_at_or_above_the_worst_case_runs_the_plan(self) -> None:
+        code, text, err = self._main("--scenarios", "S2", "--max-run-usd", "13.40")
+        self.assertEqual(code, acc.EXIT_PASSED, text + err)
+        self.assertIn("Worst case for this selection: about $13.40.", text)
+
+    def test_the_preflight_is_held_to_its_own_cap(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = acc.main(["--preflight-only", "--dry-run", "--max-run-usd", "0.10"])
+        self.assertEqual(code, acc.EXIT_USAGE, stdout.getvalue() + stderr.getvalue())
+        self.assertIn("is below the preflight's cap of $0.20", stderr.getvalue())
+
+    def test_a_real_run_states_its_worst_case_before_the_first_subject(self) -> None:
+        """A run that is not a dry run printed no worst case at all; now spend_summary's lines
+        come before the first subject starts."""
+
+        class Stop(Exception):
+            pass
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        argv = [
+            "--config",
+            "user",
+            "--scenarios",
+            "S2",
+            "--data-root",
+            str(self.root),
+            "--out",
+            str(self.out),
+            "--workspace-root",
+            str(self.workspaces),
+        ]
+        env = {"FATHOM_HOME": "", "CLAUDE_CONFIG_DIR": str(self.config)}
+        seen: list[str] = []
+
+        def stop(*_args: object, **_kwargs: object) -> None:
+            seen.append(stdout.getvalue())
+            raise Stop
+
+        with (
+            mock.patch.object(acc.shutil, "which", return_value="claude-never-run"),
+            mock.patch.object(acc, "run_scenario", side_effect=stop),
+            mock.patch.object(acc, "run_subject", side_effect=AssertionError("spawned")),
+            mock.patch.dict(os.environ, env),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(Stop),
+        ):
+            acc.main(argv)
+        self.assertEqual(len(seen), 1, stderr.getvalue())
+        self.assertIn("Worst case for this selection: about $13.40.", seen[0])
+        self.assertLess(
+            seen[0].index("Worst case for this selection"), seen[0].index("S2 from-scratch")
+        )
+
+
+SMOKE_TEXT = (
+    "SMOKE PLAN: 6 spawns, per-spawn caps summed to $2.40, $3.90 with retries\n"
+    "check 1 ... ok\n"
+    "SMOKE SPEND: $0.37 over 6 spawns\n"
+    "SMOKE RESULT: ALL PASS"
+)
+
+
+def _mcp_smoke_result(spend_line: str) -> list[dict]:
+    """The MCP smoke tool's result as the CLI streams it: one text block holding the
+    server's JSON, which carries smoke's stdout twice, as ``output`` and as ``stdout``."""
+    out = f"{spend_line}\nSMOKE RESULT: ALL PASS\n"
+    payload = {"ok": True, "exit_code": 0, "output": out, "stdout": out, "stderr": ""}
+    return [{"type": "text", "text": json.dumps(payload)}]
+
+
+class SpendTests(unittest.TestCase):
+    """T61a: the harness prices smoke in its worst case and sums what the subjects spent."""
+
+    def test_smoke_spend_sums_the_spend_lines_of_one_result(self) -> None:
+        text = (
+            "SMOKE SPEND: $0.37 over 6 spawns\n"
+            "SMOKE RESULT: ALL PASS\n"
+            "SMOKE SPEND: at least $0.10 over 7 attempts of 6 spawns (a retried attempt's spend "
+            "is not reported)\n"
+        )
+        self.assertAlmostEqual(acc.smoke_spend_usd(text), 0.47)
+
+    def test_smoke_spend_reads_an_mcp_result_once(self) -> None:
+        payload = json.loads(_mcp_smoke_result("SMOKE SPEND: $0.37 over 6 spawns")[0]["text"])
+        self.assertAlmostEqual(acc.smoke_spend_usd(json.dumps(payload)), 0.37)
+
+    def test_smoke_spend_is_none_without_a_figure(self) -> None:
+        self.assertIsNone(acc.smoke_spend_usd("SMOKE SPEND: not reported\nSMOKE RESULT: FAIL"))
+        self.assertIsNone(acc.smoke_spend_usd("SMOKE RESULT: ALL PASS"))
+        self.assertIsNone(acc.smoke_spend_usd("echo 'SMOKE SPEND: $1.00 over 6 spawns'"))
+
+    def _stream(self) -> acc.Analysis:
+        return _analysis(
+            _use("b", "Bash", {"command": f"{PLUGIN_CMD} smoke"}),
+            _result("b", SMOKE_TEXT),
+            _use("m", "mcp__plugin_fathom_fathom__smoke", {}),
+            _result("m", _mcp_smoke_result("SMOKE SPEND: $0.10 over 6 spawns")),
+            _use("r", "Read", {"file_path": CACHE + "\\commands\\smoke.md"}),
+            _result("r", "It prints SMOKE SPEND: $9.99 over 6 spawns at the end."),
+            _final(),
+        )
+
+    def test_smoke_cost_counts_the_calls_that_may_have_run_smoke(self) -> None:
+        self.assertAlmostEqual(acc.smoke_cost_usd(self._stream()), 0.47)
+        self.assertIsNone(acc.smoke_cost_usd(_analysis(_final())))
+
+    def test_the_verdict_carries_the_smoke_cost(self) -> None:
+        def verdict(analysis: acc.Analysis) -> dict:
+            return acc.verdict_record(
+                scenario=_scenario(),
+                status="passed",
+                setup={"workspace": "ws"},
+                run=acc.SubjectRun(exit_code=0, timed_out=False, wall_s=1.0),
+                analysis=analysis,
+                visibility=acc.assess_visibility(analysis),
+                checks=[],
+            )
+
+        self.assertAlmostEqual(verdict(self._stream())["smoke_cost_usd"], 0.47)
+        quiet = verdict(_analysis(_final()))
+        self.assertIn("smoke_cost_usd", quiet)
+        self.assertIsNone(quiet["smoke_cost_usd"])
+
+    def test_the_worst_case_prices_one_smoke_run(self) -> None:
+        every = acc.load_scenarios(acc.SCENARIOS_FILE.read_text(encoding="utf-8"))
+        s2 = acc.select_scenarios(every, "S2")
+        # $3.00 session + $1.50 ledger stop + $5.00 trial cap + $3.90 smoke.
+        self.assertAlmostEqual(acc.worst_case_usd(s2, 3.0), 13.40)
+        lines = acc.spend_summary(s2, 3.0)
+        self.assertEqual(lines[-1], "Worst case for this selection: about $13.40.")
+        s2_line = next(line for line in lines if line.startswith("S2:"))
+        self.assertIn(
+            "one smoke run ($3.90); each further smoke run the subject starts adds up to $3.90",
+            s2_line,
+        )
+        self.assertNotIn("plus cents", s2_line)
+        # Told-not-to-spend scenarios add only their session cap.
+        self.assertAlmostEqual(acc.worst_case_usd(every, 3.0), 19.40)
+        self.assertAlmostEqual(acc.worst_case_usd(acc.select_scenarios(every, "S1"), 3.0), 3.0)
+
+    def test_spend_total_sums_the_sessions_and_the_smoke_inside_them(self) -> None:
+        verdicts = [
+            {"scenario": "S1", "subject": {"cost_usd": 1.25}, "smoke_cost_usd": 0.37},
+            {"scenario": "S2", "subject": {"cost_usd": None}, "smoke_cost_usd": None},
+        ]
+        lines = acc.spend_total_lines(verdicts)
+        self.assertEqual(
+            lines[0],
+            "SPENT: $1.25 reported by 1 of 2 subject sessions (total_cost_usd); "
+            "smoke inside them: $0.37",
+        )
+
+    def test_a_skipped_scenario_is_not_a_session(self) -> None:
+        verdicts = [
+            {"scenario": "S1", "subject": {"cost_usd": 1.25}, "smoke_cost_usd": None},
+            {"scenario": "S2", "name": "x", "status": "skipped", "reason": "Skipped."},
+        ]
+        lines = acc.spend_total_lines(verdicts)
+        self.assertTrue(
+            lines[0].startswith("SPENT: $1.25 reported by 1 of 1 subject sessions"), lines
+        )
+        self.assertIn("smoke inside them: none reported", lines[0])
+
+    def test_cents_add_without_float_noise(self) -> None:
+        verdicts = [{"subject": {"cost_usd": 0.1}, "smoke_cost_usd": 0.1} for _ in range(3)]
+        self.assertIn("SPENT: $0.30 reported by 3 of 3", acc.spend_total_lines(verdicts)[0])
+        self.assertIn("smoke inside them: $0.30", acc.spend_total_lines(verdicts)[0])
+
 
 class ReportTests(unittest.TestCase):
     def test_the_report_renders_a_judged_and_a_skipped_scenario(self) -> None:
@@ -1857,6 +2042,7 @@ class ReportTests(unittest.TestCase):
         self.assertIn("Discovery is not attributable to the plugin", report)
         self.assertIn("## S9 later: SKIPPED", report)
         self.assertIn("Banks: alpha-v1 and beta.", report)
+        self.assertIn("SPENT: $0.43 reported by 1 of 1 subject sessions", report)
 
 
 if __name__ == "__main__":

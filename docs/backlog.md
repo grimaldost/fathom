@@ -143,14 +143,6 @@ On Windows a stale `fathom.exe` or `python` process can hold files in the venv, 
 surfaces as an unrelated `uv sync` error. Change: an orphan-process pre-flight in `fathom smoke`,
 as part of FATH-B64's group.
 
-**FATH-B88 — `smoke` and the acceptance harness hold no dollar ceiling and print no spend.** *(S)*
-An approval stated in dollars has no surface to bind to: `smoke` takes no ceiling and prints no
-total, and the acceptance harness's live smoke spawns reach no ledger, so the guide can only say
-"a few cents". Held by policy D8 (additive); the 2026-11-17 feedback triage recommends excepting this row
-from D8, an open owner decision. Three reports and a lineage. Change: print the summed caps before the first spawn and the summed
-`total_cost_usd` after the last, refuse a ceiling below the caps, and carry smoke's total into
-the harness's `verdict.json`.
-
 **FATH-B89 — A passing `smoke` does not say which conditions it did not exercise.** *(S)*
 `smoke` prints a count of checks and names none it skipped, so a pass can hide that the
 condition a fix targeted never arose (a credential refresh with hours left on the access token,
@@ -448,3 +440,4 @@ is the whole record.
 | FATH-B56 | Moot: FATH-B36 retired the `[tools] repo` invocation it described. | 0.13.0 |
 | FATH-B73 | Moot: FATH-B36 retired the strategy whose engine checks it described. | 0.13.0 |
 | FATH-B74 | Moot: FATH-B36 retired the strategy whose engine checkout it described. | 0.13.0 |
+| FATH-B88 | `fathom smoke` prints its worst case with retries and its spend and refuses a lower `--max-run-usd`; the acceptance harness prices one smoke run in its worst case, refuses a lower `--max-run-usd`, sums what the subjects spent and records `smoke_cost_usd` in `verdict.json`. | Unreleased |

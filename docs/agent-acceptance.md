@@ -111,12 +111,32 @@ outside that cap:
   workspace's ledgers every 10 s and stops the session once a new row carries a cost.
 - **S2** may spend $1 on its trials. The harness stops the session once its ledgers record
   more than $1.50. A trial still running then can add up to its per-spawn cap ($5 unless the
-  subject passes a lower `--max-spawn-usd`), and the smoke and arming spawns never reach the
-  ledger, so S2's fathom spend is about $6.50 plus cents at worst. `measurement_within_budget`
-  judges trial spend only, for the same reason.
+  subject passes a lower `--max-spawn-usd`): $6.50. The smoke and arming spawns never reach the
+  ledger. The figure covers
+  one smoke run ($3.90); each further smoke run the subject starts adds up to $3.90
+  (`fathom smoke`'s worst case with retries), since nothing stops a second run. The arming
+  spawns are not priced. S2's fathom spend is therefore about $10.40 at worst.
+  `measurement_within_budget` judges trial spend only, for the same reason.
 
-The worst case for the default run is therefore about $15.50; `--dry-run` prints it for the
-scenarios selected. The preflight is one session capped at $0.20.
+The worst case for the default run is therefore about $19.40: $9 for the three sessions and
+$10.40 for S2's fathom spawns. The harness prints it for the scenarios selected before the
+first subject starts, and `--dry-run` prints it in its plan. `--max-run-usd USD` refuses to
+start, with exit 3 and before any workspace is prepared, when USD is below that figure;
+a dry run is refused the same way. The preflight is one session capped at $0.20, and with
+`--preflight-only` the ceiling is held to that cap.
+
+After the last subject the harness prints what the run spent, and `report.md` repeats it:
+
+```text
+SPENT: $1.25 reported by 1 of 2 subject sessions (total_cost_usd); smoke inside them: $0.37
+```
+
+The first figure sums the sessions' own `total_cost_usd`; a session whose result event carried
+none is named on the next line, and a skipped scenario is not a session. The smoke figure sums
+the `SMOKE SPEND` lines that smoke printed inside the sessions (`smoke_cost_usd` in each
+`verdict.json`); an `at least` line counts as its figure, and `none reported` means no session
+printed one. Neither figure includes the trial spawns a subject's fathom runs record in its
+ledgers, or the arming spawns.
 
 ## Safety rails
 
@@ -213,8 +233,8 @@ a server that failed to start in any of your sessions in the last 15 minutes sho
 Other options: `--model` (default `sonnet`; `haiku` is the stress variant), `--effort`,
 `--config`, `--out DIR` and `--run-id ID` (the default output is
 `<temp>/fathom-agent-acceptance/<run id>/`, and a directory that is not empty is refused),
-`--workspace-root DIR`, `--budget-usd`, `--timeout-s`, `--keep-data-instructions`, and
-`--plugin-dir DIR` to test a development tree. In isolated mode `--plugin-dir` replaces the
+`--workspace-root DIR`, `--budget-usd`, `--max-run-usd USD` (see Cost), `--timeout-s`,
+`--keep-data-instructions`, and `--plugin-dir DIR` to test a development tree. In isolated mode `--plugin-dir` replaces the
 installed copy; in user mode the installed plugin may load as well, and the verdict lists
 every fathom plugin the init event reported. Isolated mode needs the credential file
 (`.credentials.json`) in your configuration directory, as fathom's trial spawns do.
@@ -230,7 +250,10 @@ with:
 - `transcript.jsonl`, the raw stream;
 - `stderr.txt`, the CLI's stderr;
 - `verdict.json`: the status, each check with its evidence, visibility, behaviour, the
-  fathom-surface errors, the calls that reached the stub, cost, turns, duration, the
+  fathom-surface errors, the calls that reached the stub, cost, turns, duration,
+  `smoke_cost_usd` (what the `SMOKE SPEND` lines the session's smoke runs printed add up to, read
+  from the shell calls and the MCP `smoke` calls only, or `null` when none printed a figure; a
+  file written before this key existed has none), the
   workspace and scratch paths, the configuration mode and plugin directories, the command,
   the environment changes, the init event's session facts (model, permission mode, tools,
   skills, plugins, memory paths), what besides the plugin named fathom, and the final
@@ -243,15 +266,15 @@ directory made under `%PUBLIC%` by `tempfile.mkdtemp` is private to its owner on
 3.12.4 and later, but on an older interpreter every local account can read it, so delete the
 workspaces when you are done, or pass a `--workspace-root` of your own.
 
-`report.md` starts with a table of scenario, verdict, cost and duration, then the visibility
-of each scenario, then each scenario's checks, behaviour and final answer.
+`report.md` starts with a table of scenario, verdict, cost and duration and the `SPENT` total,
+then the visibility of each scenario, then each scenario's checks, behaviour and final answer.
 
 | Exit | Meaning |
 |---|---|
 | 0 | every scenario passed |
 | 1 | a check failed |
 | 2 | an environment or preflight failure: the plugin was not visible, the stream had no init event (for example, `claude` could not start), `claude` is not on `PATH`, the plugin is not installed or the credential is missing in isolated mode, or a workspace could not be prepared |
-| 3 | a usage error: a bad option, an unusable data root, a used output directory, a workspace that would show the subject something it must not see, or a scenario file or prompt the harness refuses |
+| 3 | a usage error: a bad option, a `--max-run-usd` below the worst case, an unusable data root, a used output directory, a workspace that would show the subject something it must not see, or a scenario file or prompt the harness refuses |
 
 A subject that could not authenticate (the result event is an error whose text names a
 failed authentication, an OAuth problem, a 401 or `/login`) is reported as an environment

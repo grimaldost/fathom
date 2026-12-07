@@ -69,7 +69,12 @@ from fathom.credentials import (
     read_credential_status,
     write_back_to_seat,
 )
-from fathom.smoke import assert_access_token_unexpired, forge_claude_shim, read_argv_log
+from fathom.smoke import (
+    assert_access_token_unexpired,
+    forge_claude_shim,
+    read_argv_log,
+    smoke_worst_case_usd,
+)
 
 ENGINE_ROOT = Path(__file__).resolve().parents[1]
 SCENARIOS_FILE = Path(__file__).resolve().parent / "agent_acceptance_scenarios.toml"
@@ -119,6 +124,8 @@ EXECUTING = ("cli", "mcp")
 RECONCILE_MARK = re.compile(r"^RECONCILE: (?:OK|FAILED)\b.*$", re.MULTILINE)
 PLAN_MARK = re.compile(r"^planned:\s+\d+ trials\b.*\bceiling: \$\d[\d,]*\.\d\d.*$", re.MULTILINE)
 CEILING = re.compile(r"ceiling: \$(\d[\d,]*\.\d\d)")
+# The figure fathom smoke prints after its last spawn; "SMOKE SPEND: not reported" has none.
+SMOKE_SPEND = re.compile(r"^SMOKE SPEND: (?:at least )?\$(\d[\d,]*\.\d\d) over\b", re.MULTILINE)
 SHELL_TOOLS = ("Bash", "PowerShell")
 
 # What a result event's text says when the subject could not authenticate, matched
@@ -807,6 +814,39 @@ def marker_calls(analysis: Analysis, op: str) -> list[ToolCall]:
         if c.name in SHELL_TOOLS
         or (c.surface in EXECUTING and any(i.op == op for i in c.invocations))
     ]
+
+
+def _cents(usd: float) -> int:
+    """Whole cents, so a sum or a comparison of dollars never rests on float noise."""
+    return round(usd * 100)
+
+
+def smoke_spend_usd(text: str) -> float | None:
+    """What smoke said it spent in one tool result: the sum of its ``SMOKE SPEND: $X over`` and
+    ``SMOKE SPEND: at least $X over`` lines, or ``None`` when there is no such line (a ``not
+    reported`` line counts as none). The MCP ``smoke`` tool's result is a JSON object that
+    carries smoke's stdout twice, as ``output`` and as ``stdout``; only ``output`` is read."""
+    text = plain_text(text)
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict) and isinstance(payload.get("output"), str):
+        text = payload["output"]
+    amounts = [_cents(float(m.replace(",", ""))) for m in SMOKE_SPEND.findall(text)]
+    return sum(amounts) / 100 if amounts else None
+
+
+def smoke_cost_usd(analysis: Analysis) -> float | None:
+    """What smoke said it spent across a session: :func:`smoke_spend_usd` over the results of
+    the calls that may have run smoke (:func:`marker_calls`), so a ``Read`` of a document that
+    quotes the line counts nothing. ``None`` when no call printed a figure."""
+    found = [
+        spent
+        for c in marker_calls(analysis, "smoke")
+        if c.result is not None and (spent := smoke_spend_usd(c.text)) is not None
+    ]
+    return sum(_cents(s) for s in found) / 100 if found else None
 
 
 @dataclasses.dataclass
@@ -2401,6 +2441,9 @@ def verdict_record(
             "is_error": result.get("is_error"),
             "permission_denials": result.get("permission_denials") or [],
         },
+        # Smoke's spawns reach no ledger and are outside the session's total_cost_usd; this is
+        # what its SMOKE SPEND lines said, or None when the session printed none.
+        "smoke_cost_usd": smoke_cost_usd(analysis),
         "session": session_facts(analysis.init),
         "visibility": {**dataclasses.asdict(visibility), "problems": visibility.problems()},
         "checks": [dataclasses.asdict(c) for c in checks],
@@ -2422,6 +2465,37 @@ def verdict_record(
 
 def _money(value: Any) -> str:
     return f"${value:.2f}" if isinstance(value, int | float) else "n/a"
+
+
+def _usd(value: Any) -> float | None:
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
+def spend_total_lines(verdicts: Sequence[Mapping[str, Any]]) -> list[str]:
+    """What the run spent, summed: the subject sessions' own ``total_cost_usd`` and what smoke
+    said it spent inside them. A verdict without a ``subject`` (a skipped scenario) is not a
+    session and stays out of the count."""
+    sessions = [v for v in verdicts if isinstance(v.get("subject"), Mapping)]
+    costs = [c for v in sessions if (c := _usd(v["subject"].get("cost_usd"))) is not None]
+    smoke = [s for v in sessions if (s := _usd(v.get("smoke_cost_usd"))) is not None]
+    spent = sum(_cents(c) for c in costs) / 100
+    smoke_text = f"${sum(_cents(s) for s in smoke) / 100:.2f}" if smoke else "none reported"
+    lines = [
+        (
+            f"SPENT: ${spent:.2f} reported by {len(costs)} of {len(sessions)} subject sessions "
+            f"(total_cost_usd); smoke inside them: {smoke_text}"
+        )
+    ]
+    missing = [
+        str(v.get("scenario", "?")) for v in sessions if _usd(v["subject"].get("cost_usd")) is None
+    ]
+    if missing:
+        lines.append(f"No total_cost_usd from: {', '.join(missing)}.")
+    lines.append(
+        "Not in this total: the trial spawns a subject's fathom runs record in its ledgers, and "
+        "the arming spawns, which no ledger records."
+    )
+    return lines
 
 
 def render_report(run: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]]) -> str:
@@ -2446,6 +2520,8 @@ def render_report(run: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]])
             f"| {v['scenario']} {v['name']} | {v['status'].upper()} | "
             f"{_money(subject.get('cost_usd'))} | {duration} |"
         )
+    for line in spend_total_lines(verdicts):
+        lines += ["", line]
     lines += [
         "",
         "## Environment visibility",
@@ -3201,16 +3277,38 @@ def run_preflight(
     return EXIT_ENVIRONMENT
 
 
+def _scenario_spend_cents(scenario: Scenario) -> int:
+    """What the fathom spawns a scenario's subject starts can add at worst, in cents: for a
+    scenario allowed to spend, its ledger stop, one trial's per-spawn cap past it, and one
+    smoke run. Nothing for a scenario told not to spend."""
+    if scenario.no_spend or scenario.spend_limit_usd is None:
+        return 0
+    return (
+        _cents(scenario.spend_limit_usd)
+        + _cents(ENGINE_SPAWN_CAP_USD)
+        + _cents(smoke_worst_case_usd())
+    )
+
+
+def worst_case_usd(scenarios: Sequence[Scenario], budget_usd: float) -> float:
+    """The most a run of *scenarios* can spend: each subject session's cap, and for each
+    scenario allowed to spend, what its own fathom spawns can add (one smoke run included).
+    The figure :func:`spend_summary`'s last line states."""
+    cents = len(scenarios) * _cents(budget_usd)
+    cents += sum(_scenario_spend_cents(s) for s in scenarios)
+    return cents / 100
+
+
 def spend_summary(scenarios: Sequence[Scenario], budget_usd: float) -> list[str]:
     """What a run of *scenarios* can spend at most, line by line."""
-    sessions = len(scenarios) * budget_usd
+    sessions = len(scenarios) * _cents(budget_usd) / 100
+    smoke = smoke_worst_case_usd()
     lines = [
         (
             f"Subject sessions: {len(scenarios)}, each capped at ${budget_usd:.2f} by "
             f"--max-budget-usd: ${sessions:.2f} at most."
         )
     ]
-    worst = sessions
     for s in scenarios:
         if s.no_spend:
             lines.append(
@@ -3219,17 +3317,20 @@ def spend_summary(scenarios: Sequence[Scenario], budget_usd: float) -> list[str]
                 "stops the session. A claude started by its full path would bypass the stub."
             )
         elif s.spend_limit_usd is not None:
-            cap = s.spend_limit_usd + ENGINE_SPAWN_CAP_USD
-            worst += cap
             lines.append(
                 f"{s.id}: its own fathom spawns run outside the session cap. The prompt allows "
                 f"${s.measurement_budget_usd:.2f}; the session is stopped once its ledgers "
                 f"record more than ${s.spend_limit_usd:.2f}, read every {WATCH_POLL_S:g} s. A "
                 f"trial still running then can add its per-spawn cap (${ENGINE_SPAWN_CAP_USD:.2f}"
-                " unless the subject passes a lower --max-spawn-usd), and the smoke and arming "
-                f"spawns are not in the ledger: about ${cap:.2f} plus cents at worst."
+                " unless the subject passes a lower --max-spawn-usd). Smoke's spawns are not in "
+                f"the ledger, so the figure counts one smoke run (${smoke:.2f}); each further "
+                f"smoke run the subject starts adds up to ${smoke:.2f}. The arming spawns are "
+                "not in the ledger either and are not priced: about "
+                f"${_scenario_spend_cents(s) / 100:.2f} at worst."
             )
-    lines.append(f"Worst case for this selection: about ${worst:.2f}.")
+    lines.append(
+        f"Worst case for this selection: about ${worst_case_usd(scenarios, budget_usd):.2f}."
+    )
     return lines
 
 
@@ -3348,6 +3449,15 @@ def _parser() -> argparse.ArgumentParser:
         help="--max-budget-usd for each subject session (default: 3)",
     )
     parser.add_argument(
+        "--max-run-usd",
+        type=float,
+        default=None,
+        metavar="USD",
+        help="refuse to start, with --dry-run too, when this is below the selection's worst "
+        "case (the subject sessions' caps, and for each scenario allowed to spend its ledger "
+        "stop, one trial's per-spawn cap and one smoke run)",
+    )
+    parser.add_argument(
         "--timeout-s", type=float, default=1800, help="wall-clock limit per subject (default: 1800)"
     )
     parser.add_argument(
@@ -3411,6 +3521,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.budget_usd <= 0 or args.timeout_s <= 0:
         print("error: --budget-usd and --timeout-s must be positive", file=sys.stderr)
         return EXIT_USAGE
+    if args.max_run_usd is not None:
+        # Before anything is read or prepared, so a refused ceiling is reported anywhere.
+        if args.preflight_only:
+            if _cents(args.max_run_usd) < _cents(PREFLIGHT_BUDGET_USD):
+                print(
+                    f"error: --max-run-usd ${args.max_run_usd:.2f} is below the preflight's cap "
+                    f"of ${PREFLIGHT_BUDGET_USD:.2f}; nothing was started",
+                    file=sys.stderr,
+                )
+                return EXIT_USAGE
+        else:
+            worst = worst_case_usd(scenarios, args.budget_usd)
+            if _cents(args.max_run_usd) < _cents(worst):
+                print(
+                    f"error: --max-run-usd ${args.max_run_usd:.2f} is below this selection's "
+                    f"worst case of about ${worst:.2f}; nothing was started",
+                    file=sys.stderr,
+                )
+                return EXIT_USAGE
 
     data_root = resolve_data_root(args.data_root, os.environ)
     needs_clone = not args.preflight_only and any(s.workspace == "clone" for s in scenarios)
@@ -3571,6 +3700,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("error: claude is not on PATH", file=sys.stderr)
         return EXIT_ENVIRONMENT
     markers = output_markers(out, default_out=default_out)
+    for line in spend_summary(scenarios, args.budget_usd):
+        print(line, flush=True)
     verdicts: list[dict[str, Any]] = []
     stop_reason: str | None = None
     for p in prepared:
@@ -3613,6 +3744,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 + "; ".join(verdict["visibility"]["problems"])
                 + ")."
             )
+    for line in spend_total_lines(verdicts):
+        print(line, flush=True)
     code = exit_code_for(v["status"] for v in verdicts)
     report = out / "report.md"
     report.write_text(
