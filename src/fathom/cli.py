@@ -432,6 +432,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Append a forced failing check to demonstrate the nonzero exit path",
     )
     smoke_p.add_argument(
+        "--max-run-usd",
+        type=float,
+        default=None,
+        dest="max_run_usd",
+        metavar="USD",
+        help="Refuse to start if USD is below smoke's worst case (its per-spawn caps with "
+        "retries, printed in the SMOKE PLAN line); nothing is spawned when it refuses",
+    )
+    smoke_p.add_argument(
         "--no-engine-boundary",
         action="store_true",
         help="Accepted and ignored: the engine-boundary check was retired in 0.13.0",
@@ -2446,9 +2455,9 @@ def _cmd_smoke(args: argparse.Namespace) -> int:
             print(f"note: smoke reads no data root; ignoring: {exc}", file=sys.stderr)
     if root is None:
         with _fathom_home_withheld():
-            return run_smoke(RealProbes(), force_fail=args.force_fail)
+            return run_smoke(RealProbes(), force_fail=args.force_fail, max_run_usd=args.max_run_usd)
     with _running_in(root, args):
-        return run_smoke(RealProbes(), force_fail=args.force_fail)
+        return run_smoke(RealProbes(), force_fail=args.force_fail, max_run_usd=args.max_run_usd)
 
 
 class _DefaultResolver:

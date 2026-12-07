@@ -36,7 +36,7 @@ uv run --with "fastmcp>=2.11.3" --with pytest python -m pytest mcp/test_server_s
 uv run --with "fastmcp==2.11.3" --with pytest python -m pytest mcp/test_server_schema.py
 FATHOM_HOME= uv run fathom reconcile                # the engine checkout: version sites
 uv run fathom --home examples/data-root reconcile   # the example data root
-uv run fathom smoke                                 # manual: real spawns, a few cents
+uv run fathom smoke --max-run-usd 3.90              # manual: real spawns, $3.90 at most with retries
 ```
 
 `FATHOM_HOME=` in front of a command sets the variable to empty for that command alone, and

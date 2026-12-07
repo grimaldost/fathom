@@ -1066,7 +1066,22 @@ class SmokeHidesItsDataRootTests(unittest.TestCase):
         plain.mkdir()
         code, _, err = self._smoke([], cwd=plain, smoke_args=("--no-engine-boundary",))
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.seen["kw"], {}, "the flag is ignored, not passed on")
+        self.assertEqual(
+            self.seen["kw"], {"max_run_usd": None}, "the flag is ignored, not passed on"
+        )
+
+    def test_the_ceiling_reaches_run_smoke_in_both_branches(self) -> None:
+        plain = self.base / "plain"
+        plain.mkdir()
+        for mode, (argv, cwd) in {
+            "outside a data root": ([], plain),
+            "inside a data root": (["--home", str(self.root)], self.base),
+        }.items():
+            with self.subTest(mode=mode):
+                self.seen.clear()
+                code, _, err = self._smoke(argv, cwd=cwd, smoke_args=("--max-run-usd", "3.9"))
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.seen["kw"], {"max_run_usd": 3.9})
 
     def test_force_fail_reaches_the_gate(self) -> None:
         plain = self.base / "plain"

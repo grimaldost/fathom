@@ -6,6 +6,19 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 
 ## [Unreleased]
 
+### Added
+
+- `fathom smoke` states what it can spend and refuses a lower ceiling (T61a, FATH-B88). Before the
+  first spawn it prints `SMOKE PLAN`: six spawns, per-spawn caps summed to $2.40, $3.90 with retries,
+  which counts each cap once for every attempt the spawn may make. After the last spawn it prints
+  `SMOKE SPEND` with what the spawns cost: a plain total, `at least` a total when a retry was made
+  (the runner keeps only the last attempt's cost of a retried spawn), or `not reported` when a
+  spawn's cost is unknown. `--max-run-usd USD`, on `fathom smoke` and `python -m fathom.smoke`, starts
+  no spawn and exits 1 when USD is below $3.90, before the credential is read. The caps and
+  attempts now live in two tables in `fathom.smoke`, which the spawn sites, the plan line and the
+  refusal all read. The MCP `smoke` tool takes no ceiling. The acceptance harness is not changed in
+  this entry: its ceiling and its sum of smoke spend follow.
+
 ### Fixed
 
 - The agent acceptance check `answer_names_banks` counts a `stem-*` glob written in the final answer
