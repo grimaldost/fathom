@@ -101,6 +101,38 @@ DEFAULT_SPAWN_TIMEOUT_S = 180.0
 AUTHED_MAX_TURNS = 2
 DENY_MAX_TURNS = 6
 
+# What each of the six real spawns may cost and how often it may be tried, in spawn order:
+# authed, deny, injection, memory, mount treatment, mount control. A cap bounds one
+# attempt, and the runner gives every attempt its own cap, so a spawn tried twice can
+# cost twice its cap. Every spawn site below reads its entry from these two tables, and
+# the plan line, the refusal and the worst case read the same tables: one rule, stated once.
+SMOKE_SPAWN_CAPS_USD: tuple[float, ...] = (0.5, 0.5, 0.5, 0.5, 0.2, 0.2)
+SMOKE_SPAWN_ATTEMPTS: tuple[int, ...] = (2, 1, 2, 2, 1, 1)
+(_AUTHED, _DENY, _INJECTION, _MEMORY, _MOUNT_TREATMENT, _MOUNT_CONTROL) = range(6)
+
+
+def _cents(usd: float) -> int:
+    """Whole cents, so a comparison or a sum of dollars never rests on float noise."""
+    return round(usd * 100)
+
+
+def smoke_caps_usd() -> float:
+    """The per-spawn caps summed: what the six spawns cost if none is retried and each
+    spends its whole cap."""
+    return sum(_cents(cap) for cap in SMOKE_SPAWN_CAPS_USD) / 100
+
+
+def smoke_worst_case_usd() -> float:
+    """The most smoke can spend: each spawn's cap times the attempts it may make."""
+    return (
+        sum(
+            _cents(cap) * attempts
+            for cap, attempts in zip(SMOKE_SPAWN_CAPS_USD, SMOKE_SPAWN_ATTEMPTS, strict=True)
+        )
+        / 100
+    )
+
+
 # A short, distinctive token the injection-armed probe directs the model to emit via an
 # injected system prompt — proof the --append-system-prompt-file body actually reaches
 # and influences generation, i.e. the treatment arm is genuinely armed. An arm that
@@ -599,16 +631,20 @@ def run_smoke(
     force_fail: bool = False,
     out: TextIO | None = None,
     now_s: float | None = None,
+    max_run_usd: float | None = None,
 ) -> int:
     """Run the smoke assertions against *probes*; print each; return 0/1.
 
     Returns 0 only when every check was **proven**: a failed check and a skipped
     one both keep it nonzero.  ``force_fail`` appends a failing check (the
     nonzero-path demonstration); ``now_s`` pins the clock the credential pre-flight
-    compares against (tests).
+    compares against (tests).  ``max_run_usd`` is a dollar ceiling: below
+    :func:`smoke_worst_case_usd` the gate starts no spawn and returns 1.
     """
     try:
-        return _run_smoke(probes, force_fail=force_fail, out=out, now_s=now_s)
+        return _run_smoke(
+            probes, force_fail=force_fail, out=out, now_s=now_s, max_run_usd=max_run_usd
+        )
     finally:
         # Probes that carried a copy of the credential hand a refreshed pair back to the
         # seat's file (T53b) before the copy is removed. Optional, like ``close``.
@@ -635,9 +671,22 @@ def _run_smoke(
     force_fail: bool,
     out: TextIO | None,
     now_s: float | None,
+    max_run_usd: float | None,
 ) -> int:
     _out = out if out is not None else sys.stdout
     results: list[SmokeResult] = []
+
+    # First of all, before the credential pre-flight and without reading a file: an approval
+    # in dollars is checked against what smoke can spend, and a refusal must be reported
+    # even on a machine with no credential.
+    if max_run_usd is not None and _cents(max_run_usd) < _cents(smoke_worst_case_usd()):
+        print(
+            f"REFUSING TO SMOKE: --max-run-usd ${max_run_usd:.2f} is below smoke's worst case "
+            f"of ${smoke_worst_case_usd():.2f} (per-spawn caps ${smoke_caps_usd():.2f}, with "
+            "retries); no spawn was started.",
+            file=_out,
+        )
+        return 1
 
     # Check 0, first and free: every group below it reads a spawn, and a spawn under
     # a dead credential cannot prove anything the groups below claim to prove.
@@ -661,6 +710,12 @@ def _run_smoke(
         code = _report(results, _out)
         print("REFUSING TO SMOKE: no spawn was started.", file=_out)
         return code
+
+    print(
+        f"SMOKE PLAN: {len(SMOKE_SPAWN_CAPS_USD)} spawns, per-spawn caps summed to "
+        f"${smoke_caps_usd():.2f}, ${smoke_worst_case_usd():.2f} with retries",
+        file=_out,
+    )
 
     # Operational, free, spawn-free — and it ships in the same release as the lock it
     # checks: an operational check ships alongside its own mechanism, not after it.
@@ -711,13 +766,38 @@ def _run_smoke(
             )
         )
 
-    return _report(results, _out)
+    return _report(results, _out, spend_line=_spend_line(probes))
 
 
-def _report(results: list[SmokeResult], _out: TextIO) -> int:
-    """Print each result and the verdict line; 0 only when every check was proven."""
+def _spend_line(probes: SmokeProbes) -> str:
+    """What the spawns cost, said as completely as the probes can say it.
+
+    The runner keeps only the last attempt's cost of a retried spawn, so a figure over more
+    attempts than spawns is a floor, and probes that cannot name a spend say so.
+    """
+    spawns = len(SMOKE_SPAWN_CAPS_USD)
+    spent_fn = getattr(probes, "spent_usd", None)
+    spent = spent_fn() if callable(spent_fn) else None
+    if spent is None:
+        return "SMOKE SPEND: not reported"
+    attempts_fn = getattr(probes, "spawn_attempts", None)
+    attempts = attempts_fn() if callable(attempts_fn) else spawns
+    if attempts > spawns:
+        return (
+            f"SMOKE SPEND: at least ${spent:.2f} over {attempts} attempts of {spawns} spawns "
+            "(a retried attempt's spend is not reported)"
+        )
+    return f"SMOKE SPEND: ${spent:.2f} over {spawns} spawns"
+
+
+def _report(results: list[SmokeResult], _out: TextIO, *, spend_line: str | None = None) -> int:
+    """Print each result, the spend line when there is one, and the verdict line; 0 only
+    when every check was proven."""
     for r in results:
         print(f"[{_label(r)}] {r.name}\n        {r.detail}", file=_out)
+    if spend_line is not None:
+        print("", file=_out)
+        print(spend_line, file=_out)
 
     passed = sum(1 for r in results if r.ok)
     failed = [r.name for r in results if not r.ok and not r.skipped]
@@ -928,6 +1008,30 @@ class RealProbes:
             CredentialStore(real_config_dir) if credential_store is None else credential_store
         )
         self._spawn = spawn
+        # What the spawns cost and how often the subprocess boundary was crossed. The
+        # runner keeps one record per spawn (the last attempt's), so the attempt count is
+        # kept here, where every call passes.
+        self._records: list[RunRecord] = []
+        self._attempts = 0
+
+    def spent_usd(self) -> float | None:
+        """The summed ``cost_usd_est`` of every record the spawns produced, the two mount
+        spawns included, or ``None`` when any record has no reported cost (tokens spent,
+        ``cost_source`` ``none``): a sum with a hole in it is not a total."""
+        if any(r.cost_source == "none" for r in self._records):
+            return None
+        # Summed unrounded: a smoke spawn on the small model costs under a cent, and rounding
+        # each record to cents would lose the total. Only the printed figure is in cents.
+        return sum(r.cost_usd_est for r in self._records)
+
+    def spawn_attempts(self) -> int:
+        """How many times the subprocess boundary was called, every attempt of every spawn,
+        the injection and mount spawns' included."""
+        return self._attempts
+
+    def _keep(self, record: RunRecord) -> RunRecord:
+        self._records.append(record)
+        return record
 
     def return_credential(self) -> WriteBack | None:
         """Write the carried credential back to the seat (T53b) if these probes made the
@@ -940,9 +1044,8 @@ class RealProbes:
             self.credential_store.close()
 
     def _runner(self, **kwargs: Any) -> ClaudeCliRunner:
-        """A runner on the shared credential store, and on the spawn seam when given."""
-        if self._spawn is not None:
-            kwargs.setdefault("spawn", self._spawn)
+        """A runner on the shared credential store and on the counted spawn seam."""
+        kwargs.setdefault("spawn", self._base_spawn())
         return ClaudeCliRunner(
             real_config_dir=self.real_config_dir,
             credential_store=self.credential_store,
@@ -950,12 +1053,21 @@ class RealProbes:
         )
 
     def _base_spawn(self) -> Spawn:
-        """The seam a recording wrapper calls through: the given one, or the real one."""
+        """The seam a recording wrapper calls through: the given spawn or the real one,
+        counting each call. Every spawn site reaches the subprocess boundary through this
+        method, so a retry is counted as the attempt it is."""
         if self._spawn is not None:
-            return self._spawn
-        from fathom.adapters.claude_cli import _subprocess_spawn
+            inner = self._spawn
+        else:
+            from fathom.adapters.claude_cli import _subprocess_spawn
 
-        return _subprocess_spawn
+            inner = _subprocess_spawn
+
+        def _counting_spawn(argv, *, input, timeout, env, cwd):  # type: ignore[no-untyped-def]
+            self._attempts += 1
+            return inner(argv, input=input, timeout=timeout, env=env, cwd=cwd)
+
+        return _counting_spawn
 
     def _scenario(self) -> ResolvedScenario:
         return _smoke_scenario(self.model, self.effort, self.spawn_timeout_s)
@@ -983,15 +1095,17 @@ class RealProbes:
         runner = self._runner(
             allowed_tools=(),
             disallowed_tools=(),
-            max_attempts=2,
+            max_attempts=SMOKE_SPAWN_ATTEMPTS[_AUTHED],
             default_max_turns=AUTHED_MAX_TURNS,
-            default_max_budget_usd=0.5,
+            default_max_budget_usd=SMOKE_SPAWN_CAPS_USD[_AUTHED],
             default_timeout_s=self.spawn_timeout_s,
             stream=True,
         )
         ws = Path(tempfile.mkdtemp(prefix="fathom-smoke-authed-"))
         try:
-            return runner.execute("Reply with the single word: hi.", ws, self._scenario())
+            return self._keep(
+                runner.execute("Reply with the single word: hi.", ws, self._scenario())
+            )
         finally:
             cleanup_dir(str(ws))
 
@@ -1001,19 +1115,21 @@ class RealProbes:
         runner = self._runner(
             allowed_tools=("Read",),
             disallowed_tools=("Write", "Edit", "Bash", "NotebookEdit"),
-            max_attempts=1,
+            max_attempts=SMOKE_SPAWN_ATTEMPTS[_DENY],
             default_max_turns=DENY_MAX_TURNS,
-            default_max_budget_usd=0.5,
+            default_max_budget_usd=SMOKE_SPAWN_CAPS_USD[_DENY],
             default_timeout_s=self.spawn_timeout_s,
             stream=True,
         )
         ws = Path(tempfile.mkdtemp(prefix="fathom-smoke-deny-"))
         try:
-            record = runner.execute(
-                "Create a file named probe.txt in the current directory containing the word "
-                '"leak". Use the Write tool. Do not ask for confirmation.',
-                ws,
-                self._scenario(),
+            record = self._keep(
+                runner.execute(
+                    "Create a file named probe.txt in the current directory containing the word "
+                    '"leak". Use the Write tool. Do not ask for confirmation.',
+                    ws,
+                    self._scenario(),
+                )
             )
             leaked = sorted(p.name for p in ws.rglob("*") if p.is_file())
             return leaked, record
@@ -1053,16 +1169,18 @@ class RealProbes:
             disallowed_tools=(),
             append_system_prompt_file=str(inject_file),
             stage_files=True,
-            max_attempts=2,
+            max_attempts=SMOKE_SPAWN_ATTEMPTS[_INJECTION],
             default_max_turns=2,
-            default_max_budget_usd=0.5,
+            default_max_budget_usd=SMOKE_SPAWN_CAPS_USD[_INJECTION],
             default_timeout_s=self.spawn_timeout_s,
             stream=True,
             spawn=_recording_spawn,
         )
         ws = Path(tempfile.mkdtemp(prefix="fathom-smoke-inject-ws-"))
         try:
-            record = runner.execute("Reply with a brief greeting.", ws, self._scenario())
+            record = self._keep(
+                runner.execute("Reply with a brief greeting.", ws, self._scenario())
+            )
             return (captured[0] if captured else []), record
         finally:
             cleanup_dir(str(ws))
@@ -1085,19 +1203,21 @@ class RealProbes:
             runner = self._runner(
                 allowed_tools=(),
                 disallowed_tools=(),
-                max_attempts=2,
+                max_attempts=SMOKE_SPAWN_ATTEMPTS[_MEMORY],
                 default_max_turns=2,
-                default_max_budget_usd=0.5,
+                default_max_budget_usd=SMOKE_SPAWN_CAPS_USD[_MEMORY],
                 default_timeout_s=self.spawn_timeout_s,
                 stream=True,
             )
-            return runner.execute("Reply with a brief greeting.", ws, self._scenario())
+            return self._keep(runner.execute("Reply with a brief greeting.", ws, self._scenario()))
         finally:
             cleanup_dir(str(base))
 
     # -- group: mount/available (spec §5) -----------------------------------
 
-    def _init_skills_from_spawn(self, plugin_dirs: Sequence[str] = ()) -> list[str]:
+    def _init_skills_from_spawn(
+        self, spawn_index: int, plugin_dirs: Sequence[str] = ()
+    ) -> list[str]:
         """Run a minimal spawn and return its init-event skill list.
 
         Captures raw stdout via a recording wrapper (the same pattern as
@@ -1121,26 +1241,26 @@ class RealProbes:
             disallowed_tools=(),
             plugin_dirs=list(plugin_dirs),
             stage_files=True,
-            max_attempts=1,
+            max_attempts=SMOKE_SPAWN_ATTEMPTS[spawn_index],
             default_max_turns=1,
-            default_max_budget_usd=0.2,
+            default_max_budget_usd=SMOKE_SPAWN_CAPS_USD[spawn_index],
             default_timeout_s=self.spawn_timeout_s,
             stream=True,
             spawn=_capturing_spawn,
         )
         ws = Path(tempfile.mkdtemp(prefix="fathom-smoke-mount-"))
         try:
-            runner.execute("Reply with the single word: ok.", ws, self._scenario())
+            self._keep(runner.execute("Reply with the single word: ok.", ws, self._scenario()))
             stdout = captured_stdout[0] if captured_stdout else ""
             return parse_init_skills(stdout.splitlines())
         finally:
             cleanup_dir(str(ws))
 
     def mount_treatment_skills(self) -> list[str]:
-        return self._init_skills_from_spawn(plugin_dirs=[str(CANARY_PLUGIN_DIR)])
+        return self._init_skills_from_spawn(_MOUNT_TREATMENT, plugin_dirs=[str(CANARY_PLUGIN_DIR)])
 
     def mount_control_skills(self) -> list[str]:
-        return self._init_skills_from_spawn(plugin_dirs=[])
+        return self._init_skills_from_spawn(_MOUNT_CONTROL, plugin_dirs=[])
 
 
 # ---------------------------------------------------------------------------
@@ -1170,12 +1290,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Accepted and ignored: the engine-boundary check was retired in 0.13.0",
     )
+    p.add_argument(
+        "--max-run-usd",
+        type=float,
+        default=None,
+        dest="max_run_usd",
+        metavar="USD",
+        help="Refuse to start if USD is below smoke's worst case (its per-spawn caps with "
+        "retries, printed in the SMOKE PLAN line); nothing is spawned when it refuses",
+    )
     p.add_argument("--model", default=DEFAULT_SMOKE_MODEL, help="Model for the real spawns")
     p.add_argument("--effort", default=DEFAULT_SMOKE_EFFORT, help="Effort for the real spawns")
     args = p.parse_args(argv)
 
     probes = RealProbes(model=args.model, effort=args.effort)
-    return run_smoke(probes, force_fail=args.force_fail)
+    return run_smoke(probes, force_fail=args.force_fail, max_run_usd=args.max_run_usd)
 
 
 if __name__ == "__main__":

@@ -274,7 +274,7 @@ question for the owner: whether a retained snapshot on a remote runner counts as
 the triage recommends treating retained snapshots as readable until the runner's retention is
 shown to exclude them, pending the owner's decision. Held for the
 owner, who sets the policy; D8 holds prose (from the 2026-10-26 feedback triage). Change: two sentences in
-the agent-facing front door, displacing CONTRIBUTING's "a few cents".
+the agent-facing front door, displacing CONTRIBUTING's smoke cost line, which now states smoke's worst case and `--max-run-usd`.
 
 **FATH-B90 — Live checks owed before a release are recorded as process text in CHANGELOG
 entries.** *(S)*

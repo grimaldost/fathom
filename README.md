@@ -62,7 +62,7 @@ cp -r <engine>/examples/data-root/scenarios/. scenarios/         # its two arms
 # set name = "my-bank" in tasks/my-bank/bank.toml, then write your own tasks and arms
 fathom validate my-bank                       # free: checks each task (below)
 fathom run my-bank --dry-run --repeats 3      # free: arms, trial count, USD ceiling
-fathom smoke                                  # a few cents: spawn isolation on real spawns
+fathom smoke --max-run-usd 3.90               # up to $3.90 with retries: spawn isolation on real spawns
 fathom run my-bank --repeats 3                # paid; resumable
 fathom report my-bank                         # free: writes report/scorecard-my-bank.md
 fathom index --write                          # free: updates docs/reports/LEDGER-INDEX.md
@@ -153,7 +153,7 @@ completed trials.
 | `fathom init [DIR]` | Create a data root. | nothing |
 | `fathom validate <bank>` | Check each task: the fixture fails the verifier, the reference solution passes it, the gate runs, and the paths the gate commands name exist. | nothing |
 | `fathom run <bank> --dry-run` | Print the arms, the trials still to buy, and a worst-case USD ceiling. | nothing |
-| `fathom smoke` | Prove credential isolation, default-deny, stream parsing, plugin mounting, the run lock and instruction files above the workspace on tiny real spawns. `--no-engine-boundary` is retired: accepted and ignored. | a few cents |
+| `fathom smoke` | Prove credential isolation, default-deny, stream parsing, plugin mounting, the run lock and instruction files above the workspace on tiny real spawns. Prints its worst case before the first spawn and what it spent after the last; `--max-run-usd USD` refuses to start below that worst case. `--no-engine-boundary` is retired: accepted and ignored. | $3.90 at most with retries ($2.40 in per-spawn caps) |
 | `fathom verify-arming` | Prove each treatment arm's injection reaches a live spawn. `fathom run` does this itself before spending. | a little |
 | `fathom run <bank>` | Run the matrix. Resumable; checks the credential, the bank and the arms before the first spawn. | yes |
 | `fathom stop <bank>` | Ask the run holding a bank's lock to stop after the trial in flight. | nothing |

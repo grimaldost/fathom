@@ -964,6 +964,297 @@ class TestRunSmoke(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Smoke's dollar ceiling: the worst case, the refusal and the spend line (T61a, FATH-B88)
+# ---------------------------------------------------------------------------
+
+
+class _SpendingProbes(StubProbes):
+    """Stub probes that report what they spent and how many spawn attempts they made."""
+
+    def __init__(self, *, spent, attempts=None, **kw):
+        super().__init__(**kw)
+        self._spent = spent
+        self._attempts = attempts
+
+    def spent_usd(self):
+        return self._spent
+
+    def spawn_attempts(self):
+        if self._attempts is None:
+            raise AssertionError("not asked for")
+        return self._attempts
+
+
+class TestSmokeWorstCase(unittest.TestCase):
+    def test_the_caps_table_has_a_cap_for_each_of_the_six_spawns(self):
+        from fathom import smoke
+
+        self.assertEqual(len(smoke.SMOKE_SPAWN_CAPS_USD), 6)
+        self.assertEqual(sum(round(c * 100) for c in smoke.SMOKE_SPAWN_CAPS_USD), 240)
+
+    def test_the_attempts_table_is_one_entry_per_spawn(self):
+        from fathom import smoke
+
+        self.assertEqual(smoke.SMOKE_SPAWN_ATTEMPTS, (2, 1, 2, 2, 1, 1))
+
+    def test_the_worst_case_is_each_cap_times_its_attempts(self):
+        from fathom import smoke
+
+        self.assertEqual(round(smoke.smoke_worst_case_usd() * 100), 390)
+
+    def test_no_spawn_site_holds_a_literal_cap_or_attempt_count(self):
+        import re
+
+        from fathom import smoke
+
+        source = Path(smoke.__file__).read_text(encoding="utf-8")
+        self.assertEqual(
+            re.findall(r"(?:default_max_budget_usd|max_attempts)=\s*[0-9.]", source), []
+        )
+
+    def test_each_spawn_site_asks_the_runner_for_its_table_entry(self):
+        from fathom import smoke
+
+        seen = []
+        real_runner = smoke.ClaudeCliRunner
+
+        def _recording_runner(**kwargs):
+            seen.append((kwargs["default_max_budget_usd"], kwargs["max_attempts"]))
+            return real_runner(**kwargs)
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ):
+            os.environ.pop("FATHOM_STREAM_DIR", None)
+            probes = smoke.RealProbes(real_config_dir=td, spawn=_fake_cli)
+            self.addCleanup(probes.close)
+            with mock.patch.object(smoke, "ClaudeCliRunner", _recording_runner):
+                probes.authed_spawn()
+                probes.deny_spawn()
+                probes.injection_spawn()
+                probes.memory_spawn()
+                probes.mount_treatment_skills()
+                probes.mount_control_skills()
+        self.assertEqual(
+            seen,
+            list(zip(smoke.SMOKE_SPAWN_CAPS_USD, smoke.SMOKE_SPAWN_ATTEMPTS, strict=True)),
+        )
+
+
+class TestSmokeCeiling(unittest.TestCase):
+    REFUSAL = (
+        "REFUSING TO SMOKE: --max-run-usd $2.40 is below smoke's worst case of $3.90 "
+        "(per-spawn caps $2.40, with retries); no spawn was started."
+    )
+
+    def _run(self, probes, **kw):
+        out = io.StringIO()
+        code = run_smoke(probes, out=out, **kw)
+        return code, out.getvalue()
+
+    def test_a_ceiling_below_the_worst_case_refuses_and_starts_no_spawn(self):
+        probes = StubProbes()
+        code, output = self._run(probes, max_run_usd=2.40)
+        self.assertEqual(code, 1)
+        self.assertEqual(probes.calls, [])
+        self.assertIn(self.REFUSAL, output)
+
+    def test_the_refusal_comes_before_the_credential_pre_flight(self):
+        dead = _live_credential(found=False)
+        probes = StubProbes(credential=dead)
+        code, output = self._run(probes, max_run_usd=0.01)
+        self.assertEqual(code, 1)
+        self.assertEqual(probes.calls, [])
+        self.assertIn("$0.01 is below smoke's worst case of $3.90", output)
+        self.assertNotIn("SMOKE RESULT", output)
+
+    def test_a_ceiling_equal_to_the_worst_case_runs_all_six_spawns(self):
+        probes = StubProbes()
+        code, output = self._run(probes, max_run_usd=3.90)
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            probes.calls[2:],
+            ["authed", "deny", "injection", "memory", "mount_treatment", "mount_control"],
+        )
+        self.assertNotIn("REFUSING", output)
+
+    def test_a_ceiling_is_compared_in_whole_cents(self):
+        code, _ = self._run(StubProbes(), max_run_usd=1.1 + 1.1 + 1.7)  # 3.9000000000000004
+        self.assertEqual(code, 0)
+        code, _ = self._run(StubProbes(), max_run_usd=3.894)  # 389 cents
+        self.assertEqual(code, 1)
+
+    def test_no_ceiling_runs_as_before(self):
+        code, output = self._run(StubProbes())
+        self.assertEqual(code, 0)
+        self.assertNotIn("REFUSING", output)
+
+    def test_the_plan_line_is_printed_before_the_first_spawn_starts(self):
+        out = io.StringIO()
+        seen = []
+
+        class _Watching(StubProbes):
+            def authed_spawn(inner):
+                seen.append(out.getvalue())
+                return super().authed_spawn()
+
+        run_smoke(_Watching(), out=out)
+        (before,) = seen
+        self.assertIn("SMOKE PLAN: 6 spawns", before)
+
+    def test_an_expired_access_token_stops_before_the_plan_line(self):
+        expired = _live_credential(at=_NOW_S, expires_at_ms=int((_NOW_S - 60) * 1000))
+        _, output = self._run(StubProbes(credential=expired), now_s=_NOW_S)
+        self.assertNotIn("SMOKE PLAN", output)
+        self.assertNotIn("SMOKE SPEND", output)
+
+
+class TestSmokeSpendLine(unittest.TestCase):
+    def _output(self, probes):
+        out = io.StringIO()
+        run_smoke(probes, out=out)
+        return out.getvalue()
+
+    def _spend_lines(self, output):
+        return [ln for ln in output.splitlines() if ln.startswith("SMOKE SPEND")]
+
+    def test_a_complete_spend_over_six_attempts_is_stated_plainly(self):
+        output = self._output(_SpendingProbes(spent=0.37, attempts=6))
+        self.assertEqual(self._spend_lines(output), ["SMOKE SPEND: $0.37 over 6 spawns"])
+
+    def test_the_spend_line_follows_the_checks_and_precedes_the_result_line(self):
+        output = self._output(_SpendingProbes(spent=0.37, attempts=6))
+        spend = output.index("SMOKE SPEND")
+        self.assertLess(output.index("SMOKE PLAN"), spend)
+        self.assertLess(output.index("[PASS] mount/available"), spend)
+        self.assertLess(spend, output.index("SMOKE RESULT"))
+
+    def test_more_attempts_than_spawns_makes_the_figure_a_floor(self):
+        output = self._output(_SpendingProbes(spent=0.37, attempts=7))
+        line = (
+            "SMOKE SPEND: at least $0.37 over 7 attempts of 6 spawns "
+            "(a retried attempt's spend is not reported)"
+        )
+        self.assertEqual(self._spend_lines(output), [line])
+
+    def test_a_probe_that_cannot_say_what_it_spent_prints_not_reported(self):
+        self.assertEqual(
+            self._spend_lines(self._output(StubProbes())), ["SMOKE SPEND: not reported"]
+        )
+        output = self._output(_SpendingProbes(spent=None, attempts=6))
+        self.assertEqual(self._spend_lines(output), ["SMOKE SPEND: not reported"])
+
+    def test_probes_without_spawn_attempts_count_one_attempt_per_spawn(self):
+        class _NoAttempts(StubProbes):
+            def spent_usd(self):
+                return 0.12
+
+        self.assertEqual(
+            self._spend_lines(self._output(_NoAttempts())), ["SMOKE SPEND: $0.12 over 6 spawns"]
+        )
+
+
+class TestRealProbesSpend(unittest.TestCase):
+    """What ``RealProbes`` adds up: the cost of every record and every attempt made."""
+
+    def _probes(self, spawn=None):
+        from fathom import smoke
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("FATHOM_STREAM_DIR", None)
+        real_runner = smoke.ClaudeCliRunner
+
+        def _quick_runner(**kwargs):
+            return real_runner(sleep=lambda _s: None, **kwargs)
+
+        patch = mock.patch.object(smoke, "ClaudeCliRunner", _quick_runner)
+        patch.start()
+        self.addCleanup(patch.stop)
+        probes = smoke.RealProbes(real_config_dir=tmp.name, spawn=spawn)
+        self.addCleanup(probes.close)
+        return probes
+
+    @staticmethod
+    def _spawn(calls, *, cost=0.01, first_fails=False, free=False):
+        def _spawn(argv, *, input, timeout, env, cwd):
+            calls.append(list(argv))
+            if first_fails and len(calls) == 1:
+                return subprocess.CompletedProcess(argv, 1, "", "API Error: 529 overloaded")
+            result = {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "num_turns": 1,
+                "result": "ok",
+                "total_cost_usd": 0.0 if free else cost,
+                "usage": {"input_tokens": 3, "output_tokens": 2},
+            }
+            init = {"type": "system", "subtype": "init", "skills": []}
+            stdout = "".join(json.dumps(e) + "\n" for e in (init, result))
+            return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+        return _spawn
+
+    def _all_six(self, probes):
+        probes.authed_spawn()
+        probes.deny_spawn()
+        probes.injection_spawn()
+        probes.memory_spawn()
+        probes.mount_treatment_skills()
+        probes.mount_control_skills()
+
+    def test_the_spend_is_the_sum_of_all_six_records_the_mount_spawns_included(self):
+        calls = []
+        probes = self._probes(self._spawn(calls))
+        self._all_six(probes)
+        self.assertEqual(round(probes.spent_usd() * 100), 6)
+        self.assertEqual(probes.spawn_attempts(), 6)
+
+    def test_costs_under_a_cent_are_summed_before_they_are_rounded(self):
+        calls = []
+        probes = self._probes(self._spawn(calls, cost=0.004))
+        self._all_six(probes)
+        self.assertAlmostEqual(probes.spent_usd(), 0.024)
+
+    def test_a_record_with_tokens_and_no_reported_cost_makes_the_spend_unknown(self):
+        calls = []
+        probes = self._probes(self._spawn(calls, free=True))
+        self._all_six(probes)
+        self.assertIsNone(probes.spent_usd())
+
+    def test_a_transient_failure_on_the_first_attempt_makes_it_seven_attempts(self):
+        calls = []
+        probes = self._probes(self._spawn(calls, first_fails=True))
+        self._all_six(probes)
+        self.assertEqual(len(calls), 7)
+        self.assertEqual(probes.spawn_attempts(), 7)
+        self.assertEqual(round(probes.spent_usd() * 100), 6)
+
+    def test_run_smoke_over_those_probes_says_at_least(self):
+        calls = []
+        probes = self._probes(self._spawn(calls, first_fails=True))
+        out = io.StringIO()
+        with mock.patch.object(probes, "credential_status", return_value=_live_credential()):
+            run_smoke(probes, out=out)
+        self.assertIn(
+            "SMOKE SPEND: at least $0.06 over 7 attempts of 6 spawns "
+            "(a retried attempt's spend is not reported)",
+            out.getvalue(),
+        )
+
+    def test_with_no_spawn_given_the_real_subprocess_boundary_is_counted(self):
+        calls = []
+        with mock.patch("fathom.adapters.claude_cli._subprocess_spawn", self._spawn(calls)):
+            probes = self._probes()
+            self._all_six(probes)
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(probes.spawn_attempts(), 6)
+        self.assertEqual(round(probes.spent_usd() * 100), 6)
+
+
+# ---------------------------------------------------------------------------
 # Shim forge + argv-log round-trip (filesystem only; the shim is never executed)
 # ---------------------------------------------------------------------------
 

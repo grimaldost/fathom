@@ -108,12 +108,12 @@ release of the engine reaches the plugin with that release.
 | Surface | What | Spend |
 |---|---|---|
 | skill `fathom-eval` | How to run an analysis, the authoring guide, the invariants, the cost rails | none |
-| `/fathom:smoke` | The real-spawn go/no-go gate | a few cents |
+| `/fathom:smoke` | The real-spawn go/no-go gate; `/fathom:smoke --max-run-usd USD` refuses to start below its worst case | $3.90 at most with retries |
 | `/fathom:plan` | Dry run: arms, trial count, USD ceiling, resume state | none |
 | `/fathom:run` | The paid matrix (resumable) | paid; the plan prints the ceiling |
 | `/fathom:report` | Render the scorecard from the ledger | none |
 | `/fathom:reconcile` | Check every fact the data root records twice | none |
-| MCP `plan` / `report` / `smoke` | Structured wrappers for the same operations | none / none / a few cents |
+| MCP `plan` / `report` / `smoke` | Structured wrappers for the same operations | none / none / $3.90 at most with retries; the MCP `smoke` tool takes no ceiling, so use `fathom smoke --max-run-usd` or `/fathom:smoke --max-run-usd` to set one |
 
 `fathom run` is intentionally not an MCP tool. A paid matrix that can take hours and appends
 to the ledger belongs in a streamed shell command (`/fathom:run`), not a synchronous tool
