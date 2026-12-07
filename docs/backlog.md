@@ -313,6 +313,8 @@ and the generic half of `review-checklist.md` are copies of keel's portable meth
 copy can drift from its source. Replacement: short pointers to keel's originals, each kept at its
 current path so links into it still resolve. Keep what is specific to this repository:
 `method-bindings.md`, the project items in `review-checklist.md` and `measured-terms.md`.
+*Progress:* `reflection-triage.md` is folded to a pointer (T39a, option (a) of the 2026-11-28 triage's
+owner decision 5); the row stays open for the other files.
 
 ## Later
 

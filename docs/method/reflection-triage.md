@@ -1,47 +1,20 @@
 # Reflection triage (closing the loop)
 
-The exit gate of **Reflect** (phase 8). Reflections are worthless if nothing
-consumes them; this step turns them into new external checks so the learning
-compounds. A series is not "done reflecting" until recurring traps are promoted.
+This file is a pointer. The template for the reflection-triage step is keel's, and keel's copy is
+the source: a copy kept here drifts, and the one this file replaced had missed every step added
+to keel's template since 0.8.0.
 
-## Inputs
+## Where the template is
 
-- `reflections.jsonl` (or wherever the project's reflection sink writes; for fathom, the
-  series' pull requests, see `method-bindings.md`), plus the review/fix logs from the series.
+- From an installed kit: `keel show reflection-triage`.
+- In the keel repository: `src/keel/templates/reflection-triage.md`, which `keel init` copies into
+  a project.
 
-## Procedure
+## What this repository binds to it
 
-1. **Read** all reflections from the series.
-2. **Cluster** them — group by underlying cause, not by symptom.
-3. For each cluster that is **recurring or high-cost**, **promote** it to exactly
-   one external destination:
-   - a new **review-checklist item** (`review-checklist.md`) — for "a reviewer
-     should have caught this";
-   - a new **guardrail script / gate** — for "a machine should catch this
-     deterministically";
-   - a **spec-template change** (`spec-template.md`) — for "the spec should have
-     required this up front" (often a new DoR check).
-4. **Record** what was promoted and where (one line per promotion), citing the
-   round/PR that motivated it.
-
-## What to promote vs. decline (feedback flows up)
-
-Reflections flow **up** into the method; the method never reaches back down into the
-reporting project. Promote only the **project-agnostic** lesson. Decline, with a one-line
-reason, the residue that belongs to someone else — and do not track its fate:
-
-- **Engine / execution-resilience** faults (orchestrator stalls, runner bugs, the salvage
-  workflow) → the orchestrator's ledger, not a method gate. Keep method-correctness and
-  engine-resilience as **separate ledgers**, so a healthy method is not blamed for an engine
-  fault, nor an executor fix smuggled into a method gate.
-- **Project-specific** knowledge (one codebase's typing/dispatch rule) → that project's own
-  review checklist. keel stays project-agnostic; it does not file into or track a consumer.
-
-## Exit gate
-
-- [ ] Every recurring/high-cost cluster has been promoted to a checklist item, a
-      guardrail, or a spec-template/DoR change — or explicitly logged as "accepted,
-      no action" with a reason.
-
-*A reflection that is read but never promoted is the write-only failure mode this
-step exists to prevent.*
+- **Reflection sink:** the pull requests of a series (their descriptions and review threads); see
+  [`method-bindings.md`](method-bindings.md).
+- **Home of engine items:** `docs/backlog.md`. Anything still open after a triage is recorded
+  there, so it travels with the repository.
+- **Home of data and campaign items:** a data root's `docs/STATUS.md` (not in this repository).
+- **Promotion target for a review finding:** [`review-checklist.md`](review-checklist.md).

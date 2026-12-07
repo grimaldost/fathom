@@ -73,7 +73,7 @@ this repository.
 | [`method/definition-of-done.md`](method/definition-of-done.md) | The exit-of-review gate: guardrails and gate commands. |
 | [`method/pre-mortem-prompt.md`](method/pre-mortem-prompt.md) | The fresh-eyes pre-mortem run against a ready spec. |
 | [`method/review-checklist.md`](method/review-checklist.md) | The review checklist; also where recurring review findings are promoted. |
-| [`method/reflection-triage.md`](method/reflection-triage.md) | Turning what a series' reflections surfaced into durable checks. |
+| [`method/reflection-triage.md`](method/reflection-triage.md) | Pointer to keel's reflection-triage template (`keel show reflection-triage`) and the homes this repository binds to it. |
 | [`method/measured-terms.md`](method/measured-terms.md) | The rule that a cost term in an estimate is measured, not modelled. |
 
 ## Not here
