@@ -35,7 +35,7 @@ and for the deltas it prints beside every other arm.
 
 ```toml
 name = "nudge"                 # required; the arm's name in the ledger and the scorecard
-adapter = "claude-cli"         # required; the only adapter
+adapter = "claude-cli"         # required; the only known value
 model = "claude-haiku-5-5"     # required; passed to `claude --model`
 strategy = "single-session"    # required; see the strategy table
 effort = "low"                 # required; passed to `claude --effort` unchanged
@@ -92,8 +92,13 @@ What `fathom run` does with a faulty arm file:
   treatment table (`[contxt]` for `[context]`) leaves the arm without its treatment, so it
   runs as the control would, under its own name. Check the spelling of every table.
 - An unknown `strategy` stops the run (including `--dry-run`) before anything spawns.
-- So does a `comparator` that names no loaded arm, names the arm itself, or forms a cycle
-  ("Comparator", below).
+- An unknown `adapter` refuses `fathom run` (including `--dry-run`) and `fathom verify-arming`
+  with exit 1, before anything is planned or spawned: `error: scenario 'nudge' has unknown
+  adapter 'claude'; known: claude-cli`. So does a treatment table, or a tool rule with a
+  specifier (`Bash(python:*)`), that the arm's adapter does not support; `claude-cli` supports
+  them all.
+- A `comparator` that names no loaded arm, names the arm itself, or forms a cycle ("Comparator",
+  below) also stops the run (including `--dry-run`).
 
 ### Tools and default-deny
 
