@@ -6,6 +6,29 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `fathom run`, `--dry-run` included, and `fathom verify-arming` refuse an arm whose
+  `adapter` is not a known one, with exit 1 and before anything is planned or spawned. The error
+  names the arm, the value and the known adapters. Until now nothing checked the value, so an arm
+  with a misspelt or empty `adapter` ran on the `claude` CLI under whatever name it carried. The
+  only known value is `claude-cli`; correct the arm file to use it. `adapter` enters
+  `config_hash`, so a corrected arm gets a new one and its earlier trials stop counting as done.
+- An arm's adapter is chosen from a registry, `adapters/registry.py`, which states what each
+  adapter can do: the scenario tables it honours, its per-spawn cap, whether it uses the Claude
+  login, and the arming and smoke probes it has. An arm that declares a table its adapter does not
+  support is refused in the same way. The credential check and the run's carried credential are
+  skipped when no planned arm uses the Claude login; the plan's dollar ceiling leaves out the arms
+  of an adapter that enforces no per-spawn cap and names that adapter on a line of its own; and a
+  treatment arm whose adapter has no arming probe fails the arming check without a spawn. Nothing
+  changes for `claude-cli` arms: their command lines, environment, plan output and `config_hash`
+  are the same.
+- The helpers in `adapters/claude_cli.py` that do not depend on the `claude` CLI moved to three
+  modules beside it: `isolation.py` (the environment a child process gets), `process.py` (the
+  subprocess boundary, process trees and temporary-directory removal) and `staging.py` (per-spawn
+  copies of an arm's files). Behaviour, messages and signatures are unchanged, and every moved
+  name is still importable from `claude_cli`.
+
 ## [0.14.0] - 2026-12-07
 
 A minor release: `fathom smoke` and the acceptance harness gain a `--max-run-usd` option, and an added
