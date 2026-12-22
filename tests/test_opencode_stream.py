@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import random
+import sqlite3
 import sys
 import unittest
 from pathlib import Path
@@ -321,6 +322,25 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(
             sorted(p.stem for p in FIXTURES.glob("*.jsonl")), sorted([*EXPECTED, "truncated"])
         )
+
+
+class StoreDumpTests(unittest.TestCase):
+    """``store.sql``, the columns of a recorded private store."""
+
+    def test_the_messages_of_each_session_are_ordered_by_seq(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.executescript((FIXTURES / "store.sql").read_text(encoding="utf-8"))
+        rows = db.execute(
+            "SELECT s.parent_id IS NULL, m.type, m.seq FROM session_message AS m"
+            " JOIN session_v2 AS s ON s.id = m.session_id ORDER BY s.parent_id IS NULL, m.seq"
+        ).fetchall()
+        order = {is_top: [kind for top, kind, _ in rows if top == is_top] for is_top in (0, 1)}
+        self.assertEqual(order[1], ["agent-switched", "user", *["assistant"] * 3, "idle"])
+        self.assertEqual(order[0], ["user", "assistant", "assistant", "idle"])
+        for is_top in (0, 1):
+            seqs = [seq for top, _, seq in rows if top == is_top]
+            self.assertEqual(seqs, sorted(set(seqs)))
 
 
 class NeverRaisesTests(unittest.TestCase):
