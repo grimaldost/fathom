@@ -36,6 +36,11 @@ usage-limit responses are classified as **infrastructure** errors so they never
 score and never burn a trial's error-retry budget; and a partial stream recovers
 what economy it can from assistant messages.
 
+The helpers that do not depend on the CLI live beside this module: the environment a
+child gets in :mod:`fathom.adapters.isolation`, the subprocess boundary and process trees
+in :mod:`fathom.adapters.process`, the per-spawn copies of an arm's files in
+:mod:`fathom.adapters.staging`. Every one of those names stays importable from here.
+
 Stdlib only.  The subprocess boundary is injectable so every test runs with a
 stub — no real spawns here (that is the smoke gate's job, spec §11).
 """
@@ -53,11 +58,53 @@ import subprocess
 import tempfile
 import time
 import warnings
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+
+# `Iterator` and `Protocol` are no longer used here; they stay so that the names
+# importable from this module do not change.
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence  # noqa: F401
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol  # noqa: F401
 
 from fathom.adapters.base import ExitStatus, RunRecord
+
+# Every name that moved to these modules is imported here, used below or not.
+from fathom.adapters.isolation import (  # noqa: F401
+    _ENV_VAR_RE,
+    _HIDDEN_DIRS,
+    _SPAWN_ENV_STRIP,
+    HARNESS_DIR_VARS,
+    HARNESS_ENV_PREFIX,
+    _comparable,
+    _dir_spellings,
+    _subst_env,
+    _withholdable,
+    env_for_agent_code,
+    hidden_dirs,
+    hidden_from_children,
+    withhold_hidden_dirs,
+    without_harness_vars,
+)
+from fathom.adapters.isolation import apply_env_template as _apply_env_template
+from fathom.adapters.process import (  # noqa: F401
+    _SHELL_DRAIN_S,
+    Spawn,
+    _drain_stopped,
+    _stop_shell_tree,
+    cleanup_dir,
+    pid_alive,
+    run_shell_bounded,
+    terminate_process_tree,
+)
+
+# An alias, not a call-through: tests and callers replace `_subprocess_spawn` here, and
+# `ClaudeCliRunner` binds it as its default spawn.
+from fathom.adapters.process import subprocess_spawn as _subprocess_spawn
+from fathom.adapters.staging import (  # noqa: F401
+    _STAGE_SKIP,
+    STAGED_PLUGIN_DIRNAME,
+    _staged_mount_name,
+    stage_arm_files,
+)
 
 if TYPE_CHECKING:
     from fathom.credentials import CredentialStore
@@ -183,265 +230,6 @@ def write_isolation_settings(config_dir: str, workspace: str | os.PathLike[str])
     body = {"claudeMdExcludes": ancestor_memory_excludes(workspace)}
     path.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
     return str(path)
-
-
-def cleanup_dir(path: str, attempts: int = 4) -> None:
-    """Best-effort recursive delete; tolerates Windows file locks from claude."""
-    for _ in range(attempts):
-        try:
-            shutil.rmtree(path)
-            return
-        except FileNotFoundError:
-            return
-        except OSError:
-            time.sleep(0.5)
-
-
-# Names left out of a staged plugin tree: the ones the plugin's tree_sha skips (version
-# control, caches, a local virtual environment and Claude Code's own cache markers). The
-# copy holds what enters config_hash, and a virtual environment would carry the absolute
-# paths of the original.
-_STAGE_SKIP: frozenset[str] = frozenset({"__pycache__", ".venv", ".git", ".in_use", ".orphaned_at"})
-
-# The directory name a staged plugin copy takes when its manifest names the plugin.
-STAGED_PLUGIN_DIRNAME = "plugin"
-
-
-def _staged_mount_name(source: Path) -> str:
-    """The directory name for the copy of the plugin mounted from *source*.
-
-    A plugin whose ``.claude-plugin/plugin.json`` gives a name is known by that name,
-    so its copy takes the fixed :data:`STAGED_PLUGIN_DIRNAME`: the directory an author
-    mounts is often named after the arm, and the argv and the skill base directory
-    Claude Code shows the model would otherwise carry it. Without a manifest name,
-    Claude Code takes the plugin's name from its directory, so the copy keeps it; that
-    name is then the plugin's identity, which the model sees in any case.
-    """
-    try:
-        meta = json.loads((source / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        meta = None
-    if isinstance(meta, dict) and meta.get("name"):
-        return STAGED_PLUGIN_DIRNAME
-    return source.name or STAGED_PLUGIN_DIRNAME
-
-
-def stage_arm_files(
-    dest: Path, *, inject: str | None, plugin_dirs: Sequence[str]
-) -> tuple[str | None, tuple[str, ...]]:
-    """Copy the arm's ``[context]`` body and ``[plugins]`` mounts into *dest*.
-
-    Returns the paths to pass in the argv instead of the declared ones. A scenario
-    declares these files under the data root, and whatever the argv names, the agent
-    can learn: a shell grant reads the process table, and Claude Code tells the model a
-    loaded skill's base directory. The copies live in a directory of the spawn's own.
-    Only paths change: config_hash is taken over the files' content, so no hash or
-    resume key moves.
-
-    A declared file or directory that does not exist is not copied, and its staged
-    path, which does not exist either, is passed on: the CLI meets the same missing
-    file it would have met before, without the declared path. Symbolic links are
-    copied as the files they point to, so no link target reaches the copy. A copy that
-    fails raises ``OSError``.
-
-    A mount's copy leaves out the names in :data:`_STAGE_SKIP` (``.git``, ``.venv``,
-    ``__pycache__`` and Claude Code's cache markers) and is named as
-    :func:`_staged_mount_name` says. A plugin that needs one of the left-out names, or
-    a path outside its own directory, does not work from the copy.
-    """
-    staged_inject: str | None = None
-    if inject:
-        source = Path(inject)
-        target = dest / f"context{source.suffix}"
-        if source.is_file():
-            shutil.copyfile(source, target)
-        staged_inject = str(target)
-    staged_mounts: list[str] = []
-    for index, mount in enumerate(plugin_dirs):
-        source = Path(mount)
-        # Each mount gets a slot of its own, so two mounts cannot collide.
-        target = dest / f"plugin-{index}" / _staged_mount_name(source)
-        if source.is_dir():
-            shutil.copytree(
-                source,
-                target,
-                ignore=lambda _dir, names: {n for n in names if n in _STAGE_SKIP},
-                ignore_dangling_symlinks=True,
-            )
-        staged_mounts.append(str(target))
-    return staged_inject, tuple(staged_mounts)
-
-
-# Host env vars that would divert a spawn OFF the copied subscription credential:
-# an API key / auth token bills the API account instead of the plan, and a base-URL
-# override or Bedrock/Vertex routing sends the spawn to a different backend entirely.
-# Any of them present in the host env would silently change WHO pays and WHAT model
-# actually answers — breaking both the isolation claim (ADR-0004) and USD comparability
-# across arms — so they are stripped from every spawn env.
-_SPAWN_ENV_STRIP: frozenset[str] = frozenset(
-    {
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_BASE_URL",
-        "ANTHROPIC_BEDROCK_BASE_URL",
-        "ANTHROPIC_VERTEX_BASE_URL",
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "AWS_BEARER_TOKEN_BEDROCK",
-    }
-)
-
-
-# fathom's own variables. fathom passes itself state through them — FATHOM_HOME names the
-# data root, which holds every task's reference material; FATHOM_STREAM_DIR and
-# FATHOM_STREAM_TAG tell the adapter where to keep a trial's raw stream, and the tag
-# carries the arm's name — and none of it is for the agent under test: an agent that can
-# read the data root can read the answers, and one that knows its arm can write it into
-# the workspace the blind verifier scores. So every variable under the prefix is stripped
-# from every spawn env, including names fathom does not use yet. Names are compared
-# case-insensitively, as Windows compares them.
-HARNESS_ENV_PREFIX = "FATHOM_"
-
-# The directory fathom was started in, as the starting shell recorded it. One way fathom
-# finds its data root is by being started inside it, and moving into the data root for a
-# command (`contextlib.chdir`) changes the process's working directory but not these
-# variables, so PWD — and OLDPWD, after a `cd` — often name the data root. A shell the
-# agent starts sets them afresh for its own directory, but the claude process itself, and
-# any MCP server it starts, keeps what it inherits. They are stripped with the FATHOM_*
-# variables; a child's shell sets them again from its own working directory.
-HARNESS_DIR_VARS: frozenset[str] = frozenset({"PWD", "OLDPWD"})
-
-
-def without_harness_vars(
-    env: Mapping[str, str], *, hidden: Iterable[str | os.PathLike[str]] | None = None
-) -> dict[str, str]:
-    """A copy of *env* without fathom's own state.
-
-    Drops every variable whose name starts with ``FATHOM_`` and the working-directory
-    variables in :data:`HARNESS_DIR_VARS`, comparing names case-insensitively, and then
-    withholds the hidden directories (:func:`withhold_hidden_dirs`): *hidden*, or, when
-    it is ``None``, the ones registered with :func:`hidden_from_children`. Any child
-    process that runs code fathom does not control should start from this.
-    """
-    named = {
-        k: v
-        for k, v in env.items()
-        if not (k.upper().startswith(HARNESS_ENV_PREFIX) or k.upper() in HARNESS_DIR_VARS)
-    }
-    return withhold_hidden_dirs(named, hidden=hidden)
-
-
-# Directories a child must not learn the location of: the data root, while a command
-# runs against it (the CLI registers it with `hidden_from_children`). Stripping by name
-# does not cover a variable that names one by VALUE: when fathom runs from a virtual
-# environment inside the data root (`uv run fathom` in a data repository that pins it),
-# VIRTUAL_ENV names that environment and PATH starts with its scripts directory.
-_HIDDEN_DIRS: list[Path] = []
-
-
-@contextlib.contextmanager
-def hidden_from_children(*paths: str | os.PathLike[str]) -> Iterator[None]:
-    """While the block runs, :func:`without_harness_vars` also withholds *paths*."""
-    entries = [Path(os.path.abspath(p)) for p in paths]
-    _HIDDEN_DIRS.extend(entries)
-    try:
-        yield
-    finally:
-        for entry in entries:
-            with contextlib.suppress(ValueError):
-                _HIDDEN_DIRS.remove(entry)
-
-
-def hidden_dirs() -> tuple[Path, ...]:
-    """The directories registered with :func:`hidden_from_children`, oldest first."""
-    return tuple(_HIDDEN_DIRS)
-
-
-def _comparable(text: str) -> str:
-    """*text* with forward slashes, and lower-cased on Windows, where paths ignore case."""
-    text = text.replace("\\", "/")
-    return text.lower() if os.name == "nt" else text
-
-
-def _dir_spellings(path: Path) -> set[str]:
-    """Comparable spellings of *path*: as given and resolved, and on a drive, the form
-    Git Bash and MSYS tools use (``/c/...``)."""
-    forms: set[str] = set()
-    candidates = [Path(os.path.abspath(path))]
-    with contextlib.suppress(OSError):
-        candidates.append(Path(path).resolve())
-    for candidate in candidates:
-        form = _comparable(str(candidate)).rstrip("/")
-        if not form or Path(candidate).parent == Path(candidate):
-            continue
-        forms.add(form)
-        drive = re.match(r"([A-Za-z]):/", form)
-        if drive:
-            forms.add(f"/{drive.group(1).lower()}/{form[3:]}")
-    return forms
-
-
-def _withholdable(path: Path) -> bool:
-    """False for a directory that holds the home or the temporary directory.
-
-    Every process is handed those through variables it cannot run without (HOME,
-    USERPROFILE, TEMP, and the PATH entries under them), so such a directory cannot be
-    withheld, and trying would break every child instead.
-    """
-    here = _dir_spellings(path)
-    for needed in (Path.home(), Path(tempfile.gettempdir())):
-        for form in _dir_spellings(needed):
-            if any(form == h or form.startswith(h + "/") for h in here):
-                return False
-    return True
-
-
-def withhold_hidden_dirs(
-    env: Mapping[str, str], *, hidden: Iterable[str | os.PathLike[str]] | None = None
-) -> dict[str, str]:
-    """A copy of *env* that names none of the *hidden* directories.
-
-    PATH keeps every entry that does not lie in one; any other variable whose value
-    names one, anywhere in it, is dropped. *hidden* defaults to the directories
-    registered with :func:`hidden_from_children`. A directory that holds the home or the
-    temporary directory is left alone (:func:`_withholdable`).
-    """
-    dirs = [Path(p) for p in (hidden if hidden is not None else _HIDDEN_DIRS)]
-    forms = sorted(
-        {f for d in dirs if _withholdable(d) for f in _dir_spellings(d)}, key=len, reverse=True
-    )
-    if not forms:
-        return dict(env)
-    # A spelling followed by a separator, a list delimiter, a quote or the end: the
-    # directory itself or a path in it, and not a sibling that shares a prefix with it.
-    named = re.compile("(?:" + "|".join(re.escape(f) for f in forms) + r")(?=$|[/;:,\"'\s])")
-
-    def _inside(entry: str) -> bool:
-        entry = _comparable(entry.strip().strip('"')).rstrip("/")
-        return any(entry == f or entry.startswith(f + "/") for f in forms)
-
-    out: dict[str, str] = {}
-    for name, value in env.items():
-        if name.upper() == "PATH":
-            out[name] = os.pathsep.join(e for e in value.split(os.pathsep) if not _inside(e))
-        elif not named.search(_comparable(value)):
-            out[name] = value
-    return out
-
-
-def env_for_agent_code(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """*env* (default: the host environment) as a process running the agent's code gets it.
-
-    Without fathom's own state (:func:`without_harness_vars`) and without the billing and
-    routing variables in :data:`_SPAWN_ENV_STRIP`, which include the API credentials.
-    A spawn gets this plus its config dir (:func:`make_spawn_env`); a gate, which runs
-    code the agent wrote and whose output goes back to the agent, gets it as it is, so
-    nothing the spawn itself is denied reaches the agent's code by that route.
-    """
-    out = without_harness_vars(os.environ if env is None else env)
-    for name in _SPAWN_ENV_STRIP:
-        out.pop(name, None)
-    return out
 
 
 def make_spawn_env(config_dir: str) -> dict[str, str]:
@@ -714,246 +502,6 @@ def build_command(
         ["--output-format", "stream-json", "--verbose"] if stream else ["--output-format", "json"]
     )
     return cmd
-
-
-# ---------------------------------------------------------------------------
-# Injectable subprocess boundary
-# ---------------------------------------------------------------------------
-
-
-class Spawn(Protocol):
-    """The subprocess boundary, injectable so tests run with a stub.
-
-    Mirrors the slice of ``subprocess.run`` the adapter needs; an implementation
-    returns a ``CompletedProcess`` or raises ``subprocess.TimeoutExpired`` /
-    ``FileNotFoundError`` exactly as the stdlib does.
-    """
-
-    def __call__(
-        self,
-        argv: Sequence[str],
-        *,
-        input: str,
-        timeout: float | None,
-        env: Mapping[str, str],
-        cwd: str | None,
-    ) -> subprocess.CompletedProcess: ...
-
-
-def terminate_process_tree(pid: int) -> None:
-    """Terminate ``pid`` and all of its descendants.
-
-    The claude CLI spawns tool subprocesses as its own children; killing only the
-    direct child (as ``subprocess.run``'s timeout does) orphans those grandchildren
-    to keep mutating the workspace the verifier is about to score. Windows:
-    ``taskkill /T`` walks the child tree. POSIX: the child is started in its own
-    session, so ``killpg`` reaches the group. Shared by the adapter spawn and
-    the acceptance harness (one home, no drift).
-    """
-    if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(pid)],
-            capture_output=True,
-            check=False,
-        )
-    else:
-        import signal
-
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
-
-
-def pid_alive(pid: int) -> bool:
-    """True if ``pid`` is a live process (used by the timeout no-orphan checks)."""
-    if os.name == "nt":
-        proc = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return str(pid) in (proc.stdout or "")
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def _subprocess_spawn(
-    argv: Sequence[str],
-    *,
-    input: str,
-    timeout: float | None,
-    env: Mapping[str, str],
-    cwd: str | None,
-) -> subprocess.CompletedProcess:
-    """Default boundary: Popen the CLI, killing the whole process tree on timeout.
-
-    ``subprocess.run``'s timeout kills only the direct child, so the CLI's tool
-    grandchildren are orphaned — they keep mutating the scored workspace, and an
-    inherited stdout pipe can block the harness past the timeout. Popen plus a
-    process-tree kill terminates them (spec §6).
-    Still re-raises ``TimeoutExpired`` (carrying whatever streamed before the kill)
-    so the adapter's timeout path can recover the economy the run burned.
-    """
-    popen_kwargs: dict[str, Any] = {}
-    if os.name != "nt":
-        # Own session/group so a timeout can killpg the CLI and its tool children.
-        popen_kwargs["start_new_session"] = True
-    proc = subprocess.Popen(
-        list(argv),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        env=dict(env),
-        cwd=cwd,
-        **popen_kwargs,
-    )
-    try:
-        out, err = proc.communicate(input=input, timeout=timeout)
-        return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
-    except subprocess.TimeoutExpired:
-        terminate_process_tree(proc.pid)
-        try:
-            out, err = proc.communicate(timeout=30)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            out, err = proc.communicate()
-        raise subprocess.TimeoutExpired(list(argv), timeout, output=out, stderr=err) from None
-
-
-# How long a stopped command's output is drained. Only a process that left the tree
-# (one that detached itself) can hold the pipes past the stop.
-_SHELL_DRAIN_S = 10.0
-
-
-def _stop_shell_tree(proc: subprocess.Popen) -> None:
-    """Stop the shell *proc* and every process under it."""
-    if os.name == "nt":
-        terminate_process_tree(proc.pid)
-        return
-    import signal
-
-    # The shell leads a session of its own (``start_new_session``), so its group id is
-    # its pid, still valid when the shell itself has already exited.
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGKILL)
-
-
-def _drain_stopped(proc: subprocess.Popen) -> tuple[str, str]:
-    """What a stopped command printed, waiting at most :data:`_SHELL_DRAIN_S`."""
-    try:
-        out, err = proc.communicate(timeout=_SHELL_DRAIN_S)
-    except subprocess.TimeoutExpired:
-        # Something outside the tree holds the pipes; stop waiting for it.
-        with contextlib.suppress(OSError):
-            proc.kill()
-        if os.name != "nt":
-            for stream in (proc.stdout, proc.stderr):
-                with contextlib.suppress(OSError):
-                    if stream is not None:
-                        stream.close()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=_SHELL_DRAIN_S)
-        return "", ""
-    return out or "", err or ""
-
-
-def run_shell_bounded(
-    cmd: str,
-    *,
-    cwd: str | os.PathLike[str],
-    env: Mapping[str, str],
-    timeout: float,
-    encoding: str | None = "utf-8",
-) -> subprocess.CompletedProcess:
-    """Run *cmd* through the shell; stop its whole process tree if it outlives *timeout*.
-
-    The runner for gate commands. ``subprocess.run``'s timeout kills the shell alone: on
-    Windows it then waits for every process still holding the output pipes, so a hung
-    test under the gate holds the matrix until it finishes; on POSIX it returns at once
-    and the shell's children run on, orphaned, writing into a workspace the caller has
-    already cleaned and the verifier is about to score. Here, on a timeout, the tree
-    (:func:`terminate_process_tree`; on POSIX, the session the shell leads) is stopped
-    before the output is drained, and ``TimeoutExpired`` is raised, carrying what was
-    read, only once it is gone. Any other exception that interrupts the wait
-    (``KeyboardInterrupt``) stops the tree too, as ``subprocess.run`` stops its child.
-
-    Returns a ``CompletedProcess`` as ``subprocess.run`` would, with text decoded as
-    *encoding* (``None``: the locale's) and undecodable bytes replaced. A stream a reader
-    thread failed to decode is ``None``, as there. The shell inherits stdin.
-    """
-    popen_kwargs: dict[str, Any] = {}
-    if os.name != "nt":
-        popen_kwargs["start_new_session"] = True
-    # cmd is a bank- or scenario-authored gate command; shell syntax is the point.
-    proc = subprocess.Popen(  # noqa: S602
-        cmd,
-        shell=True,
-        cwd=str(cwd),
-        env=dict(env),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding=encoding,
-        errors="replace",
-        **popen_kwargs,
-    )
-    try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _stop_shell_tree(proc)
-        out, err = _drain_stopped(proc)
-        raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err) from None
-    except BaseException:
-        _stop_shell_tree(proc)
-        with contextlib.suppress(OSError):
-            proc.kill()
-        raise
-    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
-
-
-# ---------------------------------------------------------------------------
-# Per-scenario environment injection ([env] table — non-secret config only)
-# ---------------------------------------------------------------------------
-
-_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-
-
-def _apply_env_template(
-    env: dict[str, str], template: Sequence[tuple[str, str]], *, workspace: str
-) -> dict[str, str]:
-    """Apply per-scenario ``[env]`` overrides to a copy of *env*.
-
-    Substitutes ``${workspace}`` -> *workspace* and ``${VAR}`` -> the inherited
-    value of VAR (empty if unset), reading from the pre-override *env* so a
-    PATH-prepend like ``<dir>;${PATH}`` works.  Non-secret config only.
-
-    *env* is the spawn env from :func:`make_spawn_env`, so the overrides land after
-    the ``FATHOM_*`` strip.  A scenario may set any name, a ``FATHOM_*`` one included
-    (say, ``FATHOM_HOME`` pointing into the workspace for an arm that evaluates a tool
-    which reads it): the value is written in the arm file and its template enters
-    ``config_hash``, so it is a declared treatment rather than a leak.  What a scenario
-    cannot do is forward the host's value — ``${FATHOM_HOME}`` (or ``${PWD}``) reads
-    the stripped env and substitutes as empty.
-    """
-    out = dict(env)
-    for key, value_template in template:
-        out[key] = _subst_env(value_template, env, workspace)
-    return out
-
-
-def _subst_env(template: str, env: Mapping[str, str], workspace: str) -> str:
-    def _repl(m: re.Match[str]) -> str:
-        name = m.group(1)
-        return workspace if name == "workspace" else env.get(name, "")
-
-    return _ENV_VAR_RE.sub(_repl, template)
 
 
 # ---------------------------------------------------------------------------
