@@ -1,0 +1,32 @@
+-- The columns a reader of fathom's private opencode store reads, from one recorded store of opencode 2.2.5:
+-- a session with one child session. Paths are placeholders.
+CREATE TABLE `session_v2` (
+  `id` text PRIMARY KEY,
+  `parent_id` text,
+  `fork_session_id` text,
+  `version` text NOT NULL,
+  `cost` real DEFAULT 0 NOT NULL,
+  `tokens_input` integer DEFAULT 0 NOT NULL,
+  `tokens_output` integer DEFAULT 0 NOT NULL,
+  `tokens_reasoning` integer DEFAULT 0 NOT NULL,
+  `tokens_cache_read` integer DEFAULT 0 NOT NULL,
+  `tokens_cache_write` integer DEFAULT 0 NOT NULL
+);
+INSERT INTO `session_v2` (`id`, `parent_id`, `fork_session_id`, `version`, `cost`, `tokens_input`, `tokens_output`, `tokens_reasoning`, `tokens_cache_read`, `tokens_cache_write`) VALUES ('ses_d6071d1ceffeYaBqcXKEbPGSdz', NULL, NULL, '2.2.5', 5.4e-05, 3, 3, 0, 0, 0);
+INSERT INTO `session_v2` (`id`, `parent_id`, `fork_session_id`, `version`, `cost`, `tokens_input`, `tokens_output`, `tokens_reasoning`, `tokens_cache_read`, `tokens_cache_write`) VALUES ('ses_d6071c4f0ffemMwN5jXTXQbQYN', 'ses_d6071d1ceffeYaBqcXKEbPGSdz', NULL, '2.2.5', 3.6e-05, 2, 2, 0, 0, 0);
+CREATE TABLE `session_message` (
+  `session_id` text NOT NULL,
+  `type` text NOT NULL,
+  `seq` integer NOT NULL,
+  `data` text NOT NULL
+);
+INSERT INTO `session_message` (`session_id`, `type`, `seq`, `data`) VALUES ('ses_d6071c4f0ffemMwN5jXTXQbQYN', 'user', 4, '{"time":{"created":1797973228398},"text":"You are a subagent spawned by another session.\n[conv:sub] Read the note and answer."}');
+INSERT INTO `session_message` (`session_id`, `type`, `seq`, `data`) VALUES ('ses_d6071c4f0ffemMwN5jXTXQbQYN', 'assistant', 5, '{"time":{"created":1797973228458,"streamed":1797973228765,"completed":1797973229122},"agent":"general","model":{"id":"stub-model","providerID":"stub","variant":"default"},"content":[{"type":"tool","id":"call_sub_0","name":"read","executed":false,"state":{"status":"completed","input":{"path":"note.txt"},"content":[{"type":"text","text":"Read file note.txt, lines 1-1\n1: alpha"}],"metadata":{"truncated":false}},"time":{"created":1797973228738,"ran":1797973228759,"completed":1797973228799}}],"snapshot":{"start":"2c7b20d231e94670b08dc2619d2a947f679a6e18","end":"2c7b20d231e94670b08dc2619d2a947f679a6e18","files":[]},"finish":"tool-calls","rawFinish":"tool_calls","cost":0.000018,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}');
+INSERT INTO `session_message` (`session_id`, `type`, `seq`, `data`) VALUES ('ses_d6071c4f0ffemMwN5jXTXQbQYN', 'assistant', 12, '{"time":{"created":1797973229163,"streamed":1797973229405,"completed":1797973229628},"agent":"general","model":{"id":"stub-model","providerID":"stub","variant":"default"},"content":[{"type":"text","text":"the child answer"}],"snapshot":{"start":"2c7b20d231e94670b08dc2619d2a947f679a6e18","end":"2c7b20d231e94670b08dc2619d2a947f679a6e18","files":[]},"finish":"stop","rawFinish":"stop","cost":0.000018,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}');
+INSERT INTO `session_message` (`session_id`, `type`, `seq`, `data`) VALUES ('ses_d6071c4f0ffemMwN5jXTXQbQYN', 'idle', 17, '{"time":{"created":1797973229641},"outcome":"succeeded"}');
+INSERT INTO `session_message` (`session_id`, `type`, `seq`, `data`) VALUES ('ses_d6071d1ceffeYaBqcXKEbPGSdz', 'agent-switched', 2, '{"time":{"created":1797973225659},"agent":"worker","previous":"worker"}');
+INSERT INTO `session_message` (`session_id`, `type`, `seq`, `data`) VALUES ('ses_d6071d1ceffeYaBqcXKEbPGSdz', 'user', 6, '{"time":{"created":1797973226774},"text":"[conv:main] Run the scripted steps.","files":[]}');
+INSERT INTO `session_message` (`session_id`, `type`, `seq`, `data`) VALUES ('ses_d6071d1ceffeYaBqcXKEbPGSdz', 'assistant', 7, '{"time":{"created":1797973226827,"streamed":1797973227731,"completed":1797973227977},"agent":"worker","model":{"id":"stub-model","providerID":"stub","variant":"default"},"content":[{"type":"tool","id":"call_main_0","name":"read","executed":false,"state":{"status":"completed","input":{"path":"note.txt"},"content":[{"type":"text","text":"Read file note.txt, lines 1-1\n1: alpha"}],"metadata":{"truncated":false}},"time":{"created":1797973227694,"ran":1797973227722,"completed":1797973227777}}],"snapshot":{"start":"2c7b20d231e94670b08dc2619d2a947f679a6e18","end":"2c7b20d231e94670b08dc2619d2a947f679a6e18","files":[]},"finish":"tool-calls","rawFinish":"tool_calls","cost":0.000018,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}');
+INSERT INTO `session_message` (`session_id`, `type`, `seq`, `data`) VALUES ('ses_d6071d1ceffeYaBqcXKEbPGSdz', 'assistant', 14, '{"time":{"created":1797973228035,"streamed":1797973228289,"completed":1797973229896},"agent":"worker","model":{"id":"stub-model","providerID":"stub","variant":"default"},"content":[{"type":"tool","id":"call_main_1","name":"subagent","executed":false,"state":{"status":"completed","input":{"agent":"general","description":"child task","prompt":"[conv:sub] Read the note and answer."},"content":[{"type":"text","text":"<subagent sessionID=\"ses_d6071c4f0ffemMwN5jXTXQbQYN\" state=\"completed\">\nthe child answer\n</subagent>"}],"metadata":{"sessionID":"ses_d6071c4f0ffemMwN5jXTXQbQYN","status":"completed","truncated":false}},"time":{"created":1797973228266,"ran":1797973228280,"completed":1797973229652}}],"snapshot":{"start":"2c7b20d231e94670b08dc2619d2a947f679a6e18","end":"2c7b20d231e94670b08dc2619d2a947f679a6e18","files":[]},"finish":"tool-calls","rawFinish":"tool_calls","cost":0.000018,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}');
+INSERT INTO `session_message` (`session_id`, `type`, `seq`, `data`) VALUES ('ses_d6071d1ceffeYaBqcXKEbPGSdz', 'assistant', 21, '{"time":{"created":1797973229936,"streamed":1797973230255,"completed":1797973230512},"agent":"worker","model":{"id":"stub-model","providerID":"stub","variant":"default"},"content":[{"type":"text","text":"the parent answer"}],"snapshot":{"start":"2c7b20d231e94670b08dc2619d2a947f679a6e18","end":"2c7b20d231e94670b08dc2619d2a947f679a6e18","files":[]},"finish":"stop","rawFinish":"stop","cost":0.000018,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}');
+INSERT INTO `session_message` (`session_id`, `type`, `seq`, `data`) VALUES ('ses_d6071d1ceffeYaBqcXKEbPGSdz', 'idle', 26, '{"time":{"created":1797973230527},"outcome":"succeeded"}');
