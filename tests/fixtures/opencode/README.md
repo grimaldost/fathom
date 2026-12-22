@@ -32,6 +32,6 @@ leave the subagent out.
 
 `store.sql` is a text dump of the columns a reader of the call's private database reads
 (`session_v2` and `session_message`), from the database behind `multi-step.jsonl`: one session
-and its child.
+and its child. `seq` orders the messages within a session.
 
 A new pinned opencode version records these again.
