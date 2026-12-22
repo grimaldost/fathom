@@ -6,6 +6,14 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 
 ## [Unreleased]
 
+### Changed
+
+- The helpers in `adapters/claude_cli.py` that do not depend on the `claude` CLI moved to three
+  modules beside it: `isolation.py` (the environment a child process gets), `process.py` (the
+  subprocess boundary, process trees and temporary-directory removal) and `staging.py` (per-spawn
+  copies of an arm's files). Behaviour, messages and signatures are unchanged, and every moved
+  name is still importable from `claude_cli`.
+
 ## [0.14.0] - 2026-12-07
 
 A minor release: `fathom smoke` and the acceptance harness gain a `--max-run-usd` option, and an added

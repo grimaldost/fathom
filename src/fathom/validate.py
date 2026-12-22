@@ -74,7 +74,8 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from fathom.adapters.claude_cli import env_for_agent_code, run_shell_bounded
+from fathom.adapters.isolation import env_for_agent_code
+from fathom.adapters.process import run_shell_bounded
 from fathom.strategies.gated_session import PLACEHOLDER_TASK_DIR, PLACEHOLDER_WORKSPACE
 from fathom.taskbank import Bank, Task
 
@@ -152,13 +153,13 @@ def run_gate(command: str, workspace: Path) -> tuple[int, str]:
     The environment is the one a gated arm's gate gets: fathom's own, without its
     ``FATHOM_*`` variables, the launch directory's ``PWD`` / ``OLDPWD``, any value
     naming the data root, or the billing and API credential variables a spawn is denied
-    (:func:`~fathom.adapters.claude_cli.env_for_agent_code`), so a gate checked here
+    (:func:`~fathom.adapters.isolation.env_for_agent_code`), so a gate checked here
     behaves as it will under a run, where it executes code the agent wrote. A gate that
     finds its tools only through a virtual environment inside the data root therefore
     fails here as it would under a run.
 
     A gate that outlives :data:`_GATE_TIMEOUT_S` is stopped with every process under it
-    (:func:`~fathom.adapters.claude_cli.run_shell_bounded`), and ``TimeoutExpired`` is
+    (:func:`~fathom.adapters.process.run_shell_bounded`), and ``TimeoutExpired`` is
     raised once they are gone.
     """
     proc = run_shell_bounded(
