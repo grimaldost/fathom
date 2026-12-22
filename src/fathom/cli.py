@@ -1589,10 +1589,10 @@ def _running_in(root: _home.DataRoot, args: argparse.Namespace) -> Iterator[None
     The data root, and the task, scenario and ledger directories when they are given
     outside it, are withheld from every child fathom starts (an agent spawn, a gate): a
     variable naming one by value is dropped and PATH loses the entries in one
-    (:func:`fathom.adapters.claude_cli.hidden_from_children`). Stripping by name alone
+    (:func:`fathom.adapters.isolation.hidden_from_children`). Stripping by name alone
     misses VIRTUAL_ENV and PATH when fathom runs from a virtual environment inside the
     data root."""
-    from fathom.adapters.claude_cli import hidden_from_children
+    from fathom.adapters.isolation import hidden_from_children
 
     here = pathlib.Path.cwd()
     _anchor_paths(args, here=here, root=root.path)
