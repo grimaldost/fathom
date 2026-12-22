@@ -6,6 +6,14 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 
 ## [Unreleased]
 
+### Added
+
+- `fathom.adapters.opencode_stream.parse_opencode_stream` reads the event stream of
+  `opencode run --format json` into a summary: the last step's text, whether the call failed and
+  with which error type and status, the cost and token sums of its steps, and the completed tool
+  calls. It never raises. Recorded streams of opencode 2.2.5 under `tests/fixtures/opencode/` pin
+  the version. No command uses it yet.
+
 ## [0.14.0] - 2026-12-07
 
 A minor release: `fathom smoke` and the acceptance harness gain a `--max-run-usd` option, and an added
