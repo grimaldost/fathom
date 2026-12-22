@@ -64,7 +64,6 @@ class TestBudgetCapThreading(unittest.TestCase):
 
     def test_the_mirrored_default_is_the_registered_one(self):
         from fathom.adapters.registry import ADAPTERS
-
         from fathom.cli import _DEFAULT_SPAWN_BUDGET_USD
 
         self.assertEqual(_DEFAULT_SPAWN_BUDGET_USD, ADAPTERS["claude-cli"].default_spawn_cap_usd)
