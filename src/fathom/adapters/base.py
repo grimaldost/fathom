@@ -3,8 +3,8 @@
 Every model invocation in fathom (task-attempt runs and judge calls alike) goes
 through a Runner (``docs/adr/0001-subscription-cli-behind-vendor-abstract-runner.md``).
 ``Runner.execute`` returns a ``RunRecord``: the raw economy and outcome of one
-spawn.  v1 ships exactly one adapter, ``claude_cli`` (subscription auth); no code
-outside ``adapters/`` may invoke a model directly.
+spawn.  :mod:`fathom.adapters.registry` lists the adapters a scenario may name and what
+each can do; no code outside ``adapters/`` may invoke a model directly.
 
 Stdlib only.
 """

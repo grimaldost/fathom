@@ -55,6 +55,7 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import warnings
@@ -791,3 +792,70 @@ class ClaudeCliRunner:
         rec.duration_s = parsed.duration_ms / 1000.0 if parsed.duration_ms else float(timeout)
         rec.result_text = (rec.result_text + f"\n[TIMEOUT after {timeout}s]").strip()
         return rec
+
+
+def make_claude_runner(
+    scenario: ResolvedScenario,
+    *,
+    max_budget_usd: float | None,
+    credential_store: CredentialStore | None,
+) -> ClaudeCliRunner:
+    """The runner a trial of *scenario* uses, built from the arm's own declarations.
+
+    Warns on stderr about an arm that would spawn without its tools or its treatment.
+    ``max_budget_usd`` is the per-spawn cap; ``None`` keeps the runner's default.
+    """
+    inject = scenario.context.inject
+    if not scenario.tools.allowed:
+        # Under headless default-deny an empty allowlist leaves the agent with
+        # no tools at all — the arm is unarmed, not evaluated.
+        print(
+            f"WARNING: scenario '{scenario.name}' has an empty tools.allowed list; "
+            "under default-deny the agent cannot read or write the workspace",
+            file=sys.stderr,
+        )
+    if inject is not None and not Path(inject).is_file():
+        # The treatment arm declares an injection file that is missing/unreadable:
+        # the spawn would carry no skill body and silently degrade to the control.
+        print(
+            f"WARNING: scenario '{scenario.name}' declares context.inject but the file is "
+            f"missing/unreadable ({inject}); the treatment arm would spawn UN-SKILLED",
+            file=sys.stderr,
+        )
+    settings_file = scenario.settings.inject
+    if settings_file is not None and not Path(settings_file).is_file():
+        # The treatment arm declares a settings.json that is missing/unreadable:
+        # the spawn would carry no hook and silently degrade to the control.
+        print(
+            f"WARNING: scenario '{scenario.name}' declares settings.inject but the file is "
+            f"missing/unreadable ({settings_file}); the treatment arm would spawn UN-HOOKED",
+            file=sys.stderr,
+        )
+    for mount_dir in scenario.plugins.mount:
+        p = Path(mount_dir)
+        try:
+            is_usable = p.is_dir() and any(p.iterdir())
+        except OSError:
+            is_usable = False
+        if not is_usable:
+            # The treatment arm declares a plugin dir that is missing/empty:
+            # the spawn would carry no plugin skills and silently degrade to the control.
+            print(
+                f"WARNING: scenario '{scenario.name}' declares plugins.mount dir "
+                f"'{mount_dir}' but it is missing or empty; "
+                "the treatment arm would spawn UNARMED (plugin unavailable)",
+                file=sys.stderr,
+            )
+    budget_kw = {} if max_budget_usd is None else {"default_max_budget_usd": max_budget_usd}
+    return ClaudeCliRunner(
+        allowed_tools=scenario.tools.allowed,
+        disallowed_tools=scenario.tools.disallowed,
+        append_system_prompt_file=inject,
+        plugin_dirs=scenario.plugins.mount,
+        # The declared files lie under the data root, and a path in the argv reaches the
+        # agent: each spawn gets copies of its own (ADR-0003).
+        stage_files=True,
+        settings_file=settings_file,
+        credential_store=credential_store,
+        **budget_kw,
+    )
