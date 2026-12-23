@@ -250,7 +250,7 @@ renaming `--no-engine-boundary`, is moot: FATH-B36 retired the check group, and 
 accepted and ignored.
 
 **FATH-B26 — A second runner adapter would make the vendor-neutrality claim true.** *(L)*
-**Built for opencode (Unreleased), against model servers on this machine only.**
+**Built for opencode (0.15.0), against model servers on this machine only.**
 The `Runner` protocol was in place with `claude-cli` as its only adapter, so the claim that the
 framework is not coupled to the subscription CLI (ADR-0001) was a design intent that nothing
 exercised. Now an arm may name `opencode-cli` (ADR-0010), and `docs/adapters/opencode.md` lists what
@@ -462,4 +462,4 @@ is the whole record.
 | FATH-B73 | Moot: FATH-B36 retired the strategy whose engine checks it described. | 0.13.0 |
 | FATH-B74 | Moot: FATH-B36 retired the strategy whose engine checkout it described. | 0.13.0 |
 | FATH-B88 | `fathom smoke` prints its worst case with retries and its spend and refuses a lower `--max-run-usd`; the acceptance harness prices one smoke run in its worst case, refuses a lower `--max-run-usd`, sums what the subjects spent and records `smoke_cost_usd` in `verdict.json`. | 0.14.0 |
-| FATH-B95 | The command, the MCP server, the skill and the authoring guide state smoke's usual cost (a few cents) and the most it can spend ($3.90), where they said "a few cents" alone; `--max-run-usd` is given as optional, and the MCP tool as taking no ceiling. | Unreleased |
+| FATH-B95 | The command, the MCP server, the skill and the authoring guide state smoke's usual cost (a few cents) and the most it can spend ($3.90), where they said "a few cents" alone; `--max-run-usd` is given as optional, and the MCP tool as taking no ceiling. | 0.15.0 |
