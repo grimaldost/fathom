@@ -50,6 +50,10 @@ _MCP_CALLS_NOTE = (
     " describe the arm without its treatment. Re-runs of one cell share a stream name, so a"
     " cell run more than once sums the streams of every run."
 )
+_USAGE_ANOMALIES_NOTE = (
+    "A negative token count or cost was counted as 0 in these runs, so their tokens and USD, and"
+    " every sum and mean they enter, are not what the runs consumed."
+)
 _CONTRAST_ALPHA = 0.05
 _CONTRAST_ALL_CRITERIA = "all criteria"
 _CONTRASTS_HEADING = "### Contrasts"
@@ -530,6 +534,36 @@ def _replication_line(bank: str, tasks_dir: pathlib.Path, scoped: list[dict]) ->
         )
     counts = _replication.cell_counts(scoped)
     return _replication.scorecard_line(reading, counts, f"tasks/{bank}")
+
+
+def _usage_anomalies(run: dict) -> tuple[str, ...]:
+    """What a run row's ``usage.anomalies`` says: where the adapter met a negative token count or
+    cost and counted it as 0. A row has the key only when there is one."""
+    return tuple(str(a) for a in (run.get("usage") or {}).get("anomalies") or ())
+
+
+def _usage_anomalies_section(raw: list[dict], ch_to_sc: dict[str, str]) -> list[str]:
+    """The scorecard's list of the run rows with a usage anomaly, whatever became of their trial.
+    Empty when there is none."""
+    rows = []
+    for rec in raw:
+        if rec.get("kind") == "run" and (found := _usage_anomalies(rec)):
+            ch = rec.get("config_hash", "")
+            sc = ch_to_sc.get(ch) or rec.get("scenario") or ch[:_HASH_PREFIX_CHARS]
+            cells = (sc, rec.get("task_id", ""), rec.get("repeat", 0), "; ".join(found))
+            rows.append("| " + " | ".join(map(str, cells)) + " |")
+    if not rows:
+        return []
+    return [
+        "## Usage Anomalies",
+        "",
+        "| Scenario | Task | Repeat | Anomalies of the run |",
+        "|---|---|---|---|",
+        *rows,
+        "",
+        f"> {_USAGE_ANOMALIES_NOTE}",
+        "",
+    ]
 
 
 def calibration_heading(*, is_context: bool) -> str:
@@ -1335,6 +1369,7 @@ def render(
 
     _section("Dev Tasks", dev_tasks)
     _section("Holdout Tasks", holdout_tasks)
+    lines.extend(_usage_anomalies_section(raw, ch_to_sc))
 
     # --- Calibration: only when the bank ships scores + hard_criteria ---
     # Heading switches to Context-Size when the bank's tasks carry [context] tags;
@@ -1399,6 +1434,7 @@ class PerTrialRow:
     output_tokens: int
     turns: int
     wall: float  # seconds
+    anomalies: tuple[str, ...] = ()  # of its run rows (_usage_anomalies)
 
 
 _HASH_LABEL_CHARS = 8
@@ -1453,6 +1489,7 @@ def per_trial_rows(
                 output_tokens=sum(u.get("output_tokens", 0) for u in usage),
                 turns=sum(r.get("turns", 0) for r in trial_runs),
                 wall=sum(r.get("duration", 0.0) for r in trial_runs),
+                anomalies=tuple(a for r in trial_runs for a in _usage_anomalies(r)),
             )
         )
     return sorted(rows, key=lambda r: (r.label, r.config_hash, r.task_id, r.repeat))
@@ -1482,4 +1519,11 @@ def render_per_trial(bank: str, rows: Sequence[PerTrialRow]) -> str:
             " no `cost_usd_est` on a legacy row); its USD leaves that run out and is a floor."
         )
         lines += ["", note]
+    if any(r.anomalies for r in rows):
+        named = ", ".join(
+            f"{r.label}/{r.task_id} repeat {r.repeat} ({'; '.join(r.anomalies)})"
+            for r in rows
+            if r.anomalies
+        )
+        lines += ["", f"{_USAGE_ANOMALIES_NOTE} {named}."]
     return "\n".join(lines) + "\n"

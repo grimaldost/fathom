@@ -138,6 +138,34 @@ class SummaryTests(unittest.TestCase):
         self.assertIsNone(parsed.error_type)
         self.assertIsNone(parsed.error_status)
 
+    def test_a_negative_cost_or_count_is_0_in_the_sum_and_is_said_by_its_step(self):
+        parsed = parse_opencode_stream(
+            stream(
+                start(),
+                finish("tool-calls", cost=1, tokens={"input": 5, "cache": {"read": 2}}),
+                start(),
+                finish("tool-calls", cost=-0.5, tokens={"input": -3, "cache": {"read": -2}}),
+                start(),
+                finish("stop", cost=0.25, tokens={"input": 4, "output": -1.5}),
+            )
+        )
+        self.assertEqual(parsed.cost_usd, 1.25)
+        self.assertEqual((parsed.tokens.input, parsed.tokens.output), (9, 0))
+        self.assertEqual(parsed.tokens.cache_read, 2)
+        self.assertEqual(
+            parsed.anomalies,
+            (
+                "step 2: negative cost",
+                "step 2: negative input tokens",
+                "step 2: negative cache_read tokens",
+                "step 3: negative output tokens",
+            ),
+        )
+
+    def test_a_stream_without_a_negative_number_has_no_anomaly(self):
+        text = stream(start(), finish("stop", cost=0, tokens={"input": 0, "output": "-1"}))
+        self.assertEqual(parse_opencode_stream(text).anomalies, ())
+
     def test_cost_sums_the_finite_numbers_of_the_step_finishes(self):
         parsed = parse_opencode_stream(
             stream(

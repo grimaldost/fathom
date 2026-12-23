@@ -52,6 +52,8 @@ class OpencodeStream:
     the events named more than one. ``step_count`` counts ``step_start`` events. The three
     ``error_*`` fields come from the first ``error`` event. ``tool_names`` is the tool of each
     completed ``tool_use`` part, in order. The timestamps are the first and last in the stream.
+    ``anomalies`` says where a cost or a token count was negative, by the number of its
+    ``step_finish``; it counts 0 in the sums.
     """
 
     prose: str
@@ -68,6 +70,7 @@ class OpencodeStream:
     tool_names: tuple[str, ...] = ()
     first_ts_ms: int | None = None
     last_ts_ms: int | None = None
+    anomalies: tuple[str, ...] = ()
 
 
 def parse_opencode_stream(text: str) -> OpencodeStream:
@@ -84,7 +87,8 @@ def parse_opencode_stream(text: str) -> OpencodeStream:
     tool_names: list[str] = []
     timestamps: list[int] = []
     totals = {field.name: 0 for field in fields(Tokens)}
-    step_count = 0
+    anomalies: list[str] = []
+    step_count = finish_count = 0
     # The last step boundary seen: None, "started", or the reason of the step_finish.
     boundary: object = None
 
@@ -110,11 +114,17 @@ def parse_opencode_stream(text: str) -> OpencodeStream:
             boundary = "started"
         elif kind == "step_finish":
             boundary = part.get("reason")
+            finish_count += 1
+            if _is_negative(part.get("cost")):
+                anomalies.append(f"step {finish_count}: negative cost")
             cost = _finite_number(part.get("cost"))
             if cost is not None:
-                costs.append(cost)
-            for name, count in _token_counts(part.get("tokens")).items():
-                totals[name] += count
+                costs.append(max(cost, 0.0))
+            for name, given in _given_tokens(part.get("tokens")).items():
+                if _is_negative(given):
+                    anomalies.append(f"step {finish_count}: negative {name} tokens")
+                elif _is_int(given):  # anything but a whole number of tokens counts 0
+                    totals[name] += given
         elif kind == "text":
             said = part.get("text")
             if isinstance(said, str) and said:
@@ -147,6 +157,7 @@ def parse_opencode_stream(text: str) -> OpencodeStream:
         tool_names=tuple(tool_names),
         first_ts_ms=timestamps[0] if timestamps else None,
         last_ts_ms=timestamps[-1] if timestamps else None,
+        anomalies=tuple(anomalies),
     )
 
 
@@ -179,19 +190,21 @@ def _finite_number(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _token_counts(tokens: object) -> dict[str, int]:
-    """One step's counts under the names of :class:`Tokens`; anything but a whole number of
-    tokens counts 0."""
+def _is_negative(value: object) -> bool:
+    return isinstance(value, int | float) and value < 0
+
+
+def _given_tokens(tokens: object) -> dict[str, Any]:
+    """What one step gives as its counts, under the names of :class:`Tokens`."""
     tokens = _as_object(tokens)
     cache = _as_object(tokens.get("cache"))
-    given = {
+    return {
         "input": tokens.get("input"),
         "output": tokens.get("output"),
         "reasoning": tokens.get("reasoning"),
         "cache_read": cache.get("read"),
         "cache_write": cache.get("write"),
     }
-    return {name: count if _is_int(count) and count > 0 else 0 for name, count in given.items()}
 
 
 def _error_message(error: object) -> str:

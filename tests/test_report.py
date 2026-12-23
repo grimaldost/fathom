@@ -1751,6 +1751,68 @@ def test_the_scorecard_and_golden_do_not_change(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# usage.anomalies: a negative count or cost was summed as 0, and the run is named
+# ---------------------------------------------------------------------------
+
+
+def _anomalous_records() -> list[dict]:
+    def _marked(ch, tid, rep, *anomalies):
+        run = _pt_run(ch, tid, rep, usd=0.1, inp=1, out=1, turns=1, wall=1.0)
+        run["usage"]["anomalies"] = list(anomalies)
+        return run
+
+    clean = _pt_run("aaa", "add", 0, usd=0.1, inp=1, out=1, turns=1, wall=1.0)
+    return [
+        clean,
+        _pt_trial("bare", "aaa", "add", 0),
+        clean | {"config_hash": "bbb"},
+        _marked("bbb", "add", 0, "store, session 1 of 1: negative cost", "second"),
+        _pt_trial("nudge", "bbb", "add", 0),
+        _marked("bbb", "sub", 2, "stream, attempt 1, step 2: negative cost"),
+        _pt_trial("nudge", "bbb", "sub", 2, status="errored"),
+        _marked("0123456789abcdef", "sub", 3, "of a run without a trial line"),
+    ]
+
+
+def _render_marked(tmp_path, records) -> str:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return render(
+            "dv-bank", ledger_dir=_pt_ledger(tmp_path, records), report_dir=tmp_path / "report"
+        ).read_text(encoding="utf-8")
+
+
+def test_the_scorecard_names_every_run_with_a_usage_anomaly(tmp_path):
+    content = _render_marked(tmp_path, _anomalous_records())
+    section = content.split("## Usage Anomalies")[1]
+    rows = [ln for ln in section.splitlines() if ln.startswith("| ") and "Scenario" not in ln]
+    assert rows == [
+        "| nudge | add | 0 | store, session 1 of 1: negative cost; second |",
+        "| nudge | sub | 2 | stream, attempt 1, step 2: negative cost |",
+        "| 0123456789ab | sub | 3 | of a run without a trial line |",
+    ]
+    assert "counted as 0" in section
+
+
+def test_the_per_trial_table_names_the_trials_with_a_usage_anomaly(tmp_path):
+    rows = _pt_rows(tmp_path, _anomalous_records())
+    table, note = render_per_trial("dv-bank", rows).split("\n\nA negative")
+    assert "| nudge | add | 0 | completed | 2 |" in table
+    assert "counted as 0" in note
+    assert "nudge/add repeat 0 (store, session 1 of 1: negative cost; second)" in note
+    assert "nudge/sub repeat 2 (stream, attempt 1, step 2: negative cost)" in note
+    assert "bare" not in note
+
+
+def test_a_report_without_a_usage_anomaly_does_not_mention_any(tmp_path):
+    records = _anomalous_records()
+    for rec in records:
+        rec.get("usage", {}).pop("anomalies", None)
+    assert "nomal" not in _render_marked(tmp_path, records)
+    assert "counted as 0" not in render_per_trial("dv-bank", _pt_rows(tmp_path, records))
+
+
+# ---------------------------------------------------------------------------
 # Hard-criteria fraction: partial credit in the core scorecard, for every bank
 # ---------------------------------------------------------------------------
 

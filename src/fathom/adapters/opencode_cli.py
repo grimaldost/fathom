@@ -20,6 +20,10 @@ What keeps an arm from being anything but what its file declares:
 * only the release all of this was measured on (:data:`MEASURED_VERSIONS`), asked of the
   executable before a call's first prompt.
 
+What a call consumed is read from the home's database when its last process has ended
+(:func:`_read_consumed`), and from the event streams when that cannot be read. The run says which,
+in ``usage.usage_source``.
+
 A refusal is an infrastructure outcome, and no model call is made once it stands. It may still
 follow a process: a refused version has started ``--version``, and a refusal between attempts
 comes after the attempts already made. ``fathom run`` makes the same checks before it plans
@@ -51,6 +55,7 @@ from typing import TYPE_CHECKING, Any
 from fathom.adapters.base import ExitStatus, RunRecord
 from fathom.adapters.claude_cli import _TRANSIENT, _USAGE_LIMIT
 from fathom.adapters.isolation import HARNESS_ENV_PREFIX, apply_env_template, withhold_hidden_dirs
+from fathom.adapters.opencode_store import StoreReading, StoreShapeError, read_store
 from fathom.adapters.opencode_stream import OpencodeStream, parse_opencode_stream
 from fathom.adapters.process import Spawn, terminate_process_tree
 from fathom.adapters.staging import stage_arm_files
@@ -495,6 +500,27 @@ class PrivateHome:
         (self.config_dir / "opencode.json").write_text(
             json.dumps(config, indent=2) + "\n", encoding="utf-8"
         )
+
+    def database_problem(self) -> str | None:
+        """Why the database is not a file of this home alone, or ``None`` when it is.
+
+        An arm with a shell can leave a link in its place, or a second name of a file elsewhere:
+        reading through one would count another store's sessions, and change that store's
+        ``-shm`` file.
+        """
+        if any(_is_link(folder) for folder in (self.path, self.xdg, self.xdg / "data")):
+            return "a folder that holds it is a link"
+        for end in ("", "-wal", "-shm"):
+            file = f"{self.database}{end}"
+            try:
+                info = os.lstat(file)
+            except OSError:
+                if not end:
+                    return "there is none"
+                continue
+            if _is_link(file) or not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                return "one of its files is not a file of the private home alone"
+        return None
 
     def variables(self) -> dict[str, str]:
         return {
@@ -1104,9 +1130,8 @@ class OpencodeCliRunner:
         streams: list[OpencodeStream] = []
 
         def _record(status: ExitStatus, detail: str = "", **fields: Any) -> RunRecord:
-            return _build_record(
-                status, streams, detail, **{"duration_s": self._clock() - start, **fields}
-            )
+            fields = {"duration_s": self._clock() - start, **fields}
+            return _build_record(status, streams, call.home, detail, **fields)
 
         for attempt in range(1, self.max_attempts + 1):
             # Every time, not only the first: what ran before may have left a file behind.
@@ -1146,42 +1171,127 @@ class OpencodeCliRunner:
         return _record(ExitStatus.ERROR)
 
 
+def _read_consumed(home: PrivateHome, streams: Sequence[OpencodeStream]) -> StoreReading | None:
+    """The reading of the home's store, or ``None``, with a warning, when it cannot stand for what
+    every attempt consumed.
+
+    It cannot when it has another shape, and when it lacks a session that an attempt's stream
+    names: what that attempt consumed would then be missing from the sums.
+    """
+    named = [s.native_session_id for s in streams]
+    try:
+        problem = home.database_problem()
+        if problem is not None:
+            raise StoreShapeError(problem)
+        reading = read_store(home.database, named[-1])
+        tops = {s.id for s in reading.sessions if s.parent_id is None}
+        if gone := {id for id in named if id is not None} - tops:
+            raise StoreShapeError(f"it lacks {len(gone)} of the sessions the streams name")
+    except StoreShapeError as exc:
+        warnings.warn(
+            f"opencode's database could not be used: {exc}. The run's tokens and cost are those of "
+            "its event stream, which leaves out every session but the main one; recorded as "
+            "usage_source=stream",
+            stacklevel=2,
+        )
+        return None
+    if named[-1] is None and reading.top_session_id in named:
+        # The only session is an earlier attempt's, and the last one left none.
+        reading = dataclasses.replace(
+            reading, top_session_id=None, top_model=None, assistant_rows_top=0
+        )
+    if reading.forks:
+        warnings.warn(
+            f"opencode's database holds {reading.forks} forked session(s), which fathom does not "
+            "make; what they consumed is not counted",
+            stacklevel=2,
+        )
+    return reading
+
+
 def _build_record(
-    status: ExitStatus, streams: Sequence[OpencodeStream], detail: str, *, duration_s: float
+    status: ExitStatus,
+    streams: Sequence[OpencodeStream],
+    home: PrivateHome,
+    detail: str,
+    *,
+    duration_s: float,
 ) -> RunRecord:
-    """The record of a call: tokens and cost of every attempt, turns and text of the last."""
-    usage = {
+    """The record of a call: tokens and cost of every attempt, turns, model and text of the last.
+
+    The numbers are the store's when it can be read, and else the streams'.
+    """
+    streamed = {
         "input_tokens": sum(s.tokens.input for s in streams),
         "output_tokens": sum(s.tokens.output for s in streams),
         "cache_read_input_tokens": sum(s.tokens.cache_read for s in streams),
         "cache_creation_input_tokens": sum(s.tokens.cache_write for s in streams),
         "reasoning_tokens": sum(s.tokens.reasoning for s in streams),
     }
-    cost = sum(max(s.cost_usd or 0.0, 0.0) for s in streams)
+    last = streams[-1] if streams else None
+    # Without an attempt no process ran a model, and there is nothing to read.
+    reading = _read_consumed(home, streams) if streams else None
+    tokens, usage = streamed, {}
+    if reading is not None:
+        sessions = reading.sessions
+        tokens = {
+            "input_tokens": sum(s.tokens_input for s in sessions),
+            "output_tokens": sum(s.tokens_output for s in sessions),
+            "cache_read_input_tokens": sum(s.tokens_cache_read for s in sessions),
+            "cache_creation_input_tokens": sum(s.tokens_cache_write for s in sessions),
+            "reasoning_tokens": sum(s.tokens_reasoning for s in sessions),
+        }
+        usage = {**tokens, "usage_source": "store", "sessions": len(sessions)}
+        cost = sum((s.cost for s in sessions), 0.0)
+        if any(tokens[name] < count for name, count in streamed.items()):
+            warnings.warn(
+                "opencode's database holds fewer tokens than its event stream gave; the "
+                "database's are recorded",
+                stacklevel=2,
+            )
+    else:
+        cost = sum((s.cost_usd or 0.0 for s in streams), 0.0)
+        if streams:
+            usage = {**tokens, "usage_source": "stream"}
+    anomalies = [f"store, {a}" for a in (reading.anomalies if reading is not None else ())]
+    anomalies += [
+        f"stream, attempt {n}, {a}" for n, s in enumerate(streams, 1) for a in s.anomalies
+    ]
+    if anomalies:
+        usage["anomalies"] = anomalies
     if cost > 0:
         # opencode multiplied the tokens by the price the providers file declares.
         cost_source = "configured"
-    elif any(usage.values()):
+    elif any(tokens.values()):
         cost_source = "none"
         warnings.warn(
-            f"no cost reported for a spawn that consumed {usage['input_tokens']} in / "
-            f"{usage['output_tokens']} out tokens; recorded as cost_source=none. Declare the "
+            f"no cost reported for a spawn that consumed {tokens['input_tokens']} in / "
+            f"{tokens['output_tokens']} out tokens; recorded as cost_source=none. Declare the "
             f"model's prices in {PROVIDERS_VAR} to have one",
             stacklevel=2,
         )
     else:
         cost_source = "reported"
-    last = streams[-1] if streams else None
+    top = reading.top if reading is not None else None
+    if top is not None:
+        turns = reading.assistant_rows_top
+    else:
+        turns = last.step_count if last is not None else 0
+    top_model = reading.top_model if reading is not None else None
+    models = reading.assistant_models if reading is not None else ()
     said = (last.result_text or "") if last is not None else ""
     return RunRecord(
         status=status,
-        tokens_in=usage["input_tokens"],
-        tokens_out=usage["output_tokens"],
-        tokens_cache=usage["cache_read_input_tokens"] + usage["cache_creation_input_tokens"],
-        num_turns=last.step_count if last is not None else 0,
+        tokens_in=tokens["input_tokens"],
+        tokens_out=tokens["output_tokens"],
+        tokens_cache=tokens["cache_read_input_tokens"] + tokens["cache_creation_input_tokens"],
+        num_turns=turns,
         duration_s=duration_s,
         cost_usd_est=cost,
         cost_source=cost_source,
+        model_id="/".join(top_model) if top_model is not None else "",
+        models_seen=list(dict.fromkeys("/".join(model) for model in models)),
+        cli_version=top.version if top is not None else "",
         result_text="\n".join(part for part in (said, detail) if part),
         usage=usage,
     )

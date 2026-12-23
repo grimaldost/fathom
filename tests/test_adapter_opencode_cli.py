@@ -16,6 +16,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+from fathom import ledger
 from fathom.adapters import opencode_cli, registry
 from fathom.adapters.base import ExitStatus, Runner
 from fathom.adapters.isolation import hidden_from_children
@@ -1254,6 +1256,7 @@ class TestOutcomes(OpencodeCase):
                 "cache_read_input_tokens": 0,
                 "cache_creation_input_tokens": 0,
                 "reasoning_tokens": 0,
+                "usage_source": "stream",
             },
         )
 
@@ -2038,6 +2041,44 @@ class TestCommandLine(OpencodeCase):
         (run,) = [r for r in map(json.loads, rows) if r["kind"] == "run"]
         self.assertEqual((run["usage"]["input_tokens"], run["cost_source"]), (2, "configured"))
         self.assertEqual(run["exit_code"], 0)
+
+    def test_the_row_of_a_run_is_made_from_the_calls_own_database(self):
+        def _call(env):
+            with contextlib.closing(sqlite3.connect(env["OPENCODE_DB"])) as db:
+                db.executescript((FIXTURES / "store.sql").read_text(encoding="utf-8"))
+            return done(fixture("multi-step"))
+
+        self.spawn.results = [_call]
+        self._arm()
+        code, out, err = self._run()
+        self.assertEqual(code, 0, out + err)
+        rows = (self.data / "ledger" / "b.jsonl").read_text(encoding="utf-8").splitlines()
+        (run,) = [r for r in map(json.loads, rows) if r["kind"] == "run"]
+        self.assertEqual(
+            run["usage"],
+            {
+                "input_tokens": 5,
+                "output_tokens": 5,
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "reasoning_tokens": 0,
+                "usage_source": "store",
+                "sessions": 2,
+            },
+        )
+        self.assertAlmostEqual(run["cost_usd_est"], 9e-05)
+        expected = {
+            "turns": 3,
+            "exit_code": 0,
+            "cli_version": "2.2.5",
+            "model_id": "stub/stub-model",
+            "models_seen": ["stub/stub-model"],
+            "cost_source": "configured",
+        }
+        self.assertEqual({name: run[name] for name in expected}, expected)
+        # No field of its own: the row is the one every adapter writes.
+        fields = {f.name for f in dataclasses.fields(ledger.RunRecord)}
+        self.assertEqual(set(run), fields | {"engine_version", "written_at"})
 
     def test_a_treatment_without_an_arming_probe_is_unknown_and_spawns_nothing(self):
         spec = dataclasses.replace(registry.ADAPTERS["opencode-cli"], make_arming_probe=None)
