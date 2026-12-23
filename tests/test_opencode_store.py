@@ -732,6 +732,15 @@ class TestRunner(OpencodeCase):
         self.assertEqual((record.model_id, record.models_seen, record.cli_version), ("", [], ""))
         self.assertEqual(len([w for w in said if "usage_source=stream" in w]), 1, said)
 
+    def assert_nobody_read(self, record, said) -> None:
+        """That neither the store nor the stream gave a number, and the row says it."""
+        self.assertEqual((record.usage, record.cost_source), ({}, "none"))
+        self.assertEqual((record.tokens_in, record.tokens_out, record.cost_usd_est), (0, 0, 0.0))
+        self.assertEqual((record.model_id, record.models_seen, record.cli_version), ("", [], ""))
+        self.assertEqual(len([w for w in said if "could not be used" in w]), 1, said)
+        self.assertEqual(len([w for w in said if "cost_source=none" in w]), 1, said)
+        self.assertNotIn("usage_source", repr(said))
+
     def test_the_recorded_call(self):
         record, said = self.run_all(self.attempt(done(fixture("multi-step")), recorded=True))
         self.assertIs(record.status, ExitStatus.OK)
@@ -795,8 +804,8 @@ class TestRunner(OpencodeCase):
         expired = subprocess.TimeoutExpired(["oc"], 7)
         record, _ = self.run_all(self.attempt(expired, session("a", 40, cost=0.5), message("a", 5)))
         self.assertEqual((record.tokens_in, record.num_turns), (40, 1))
-        # It was not stopped in its first step: the store has what a step consumed.
-        self.assertEqual((record.cost_usd_est, record.cost_source), (0.5, "configured"))
+        # The store has what its steps consumed, and nothing says that it was all.
+        self.assertEqual((record.cost_usd_est, record.cost_source), (0.5, "none"))
         self.assertEqual(record.model_id, "stub/stub-model")
 
     def test_a_last_attempt_that_left_no_trace_does_not_take_an_earlier_ones_turns(self):
@@ -828,12 +837,21 @@ class TestRunner(OpencodeCase):
                 self.assertEqual((record.cost_usd_est, record.cost_source), (0.5, "configured"))
                 self.assertEqual(set(record.usage), {*KEYS, "usage_source"})
 
-    def test_without_a_store_a_call_is_marked_whatever_became_of_it(self):
+    def test_without_a_store_a_call_that_gave_a_number_is_marked(self):
         ends = {
             "an answer": done(step_stream("a")),
-            "a failure without a number": done(error_stream(status=400), 1),
-            "no output": done("", 1),
-            "a call stopped before any output": subprocess.TimeoutExpired(["oc"], 7),
+            "an answer that says 0": done(step_stream("a", tokens=0)),
+            "a failure after a step": done(step_stream("a", error=error_stream(status=400)), 1),
+            "a call stopped after a step": subprocess.TimeoutExpired(
+                ["oc"], 7, output=step_stream("a", reason="tool-calls")
+            ),
+            **{
+                name: done(STARTED + json.dumps({"type": "step_finish", "part": part}))
+                for name, part in {
+                    "a negative count alone": {"reason": "stop", "tokens": {"input": -1}},
+                    "tokens and no cost": {"reason": "stop", "tokens": {"input": 4}},
+                }.items()
+            },
         }
         for name, end in ends.items():
             with self.subTest(end=name):
@@ -932,13 +950,16 @@ class TestRunner(OpencodeCase):
             card = report.render("b", ledger_dir=books, report_dir=books / "report")
             return records, warned, card.read_text(encoding="utf-8")
 
-    def assert_part_of_the_cost(self, *attempts, usd: float, tokens: int, source: str) -> str:
+    def assert_part_of_the_cost(
+        self, *attempts, usd: float, tokens: int, source: str | None
+    ) -> str:
         """That the call's cost is recorded as unknown and shown as a floor, its numbers kept.
-        Gives the warning."""
+        *source* is None when there is no number to keep. Gives the warning."""
         whole = (self.attempt(done(step_stream("a", cost=1.0)), session("s", 1, 1, cost=1.0)),)
         (record, other), said, card = self.reported(attempts, whole)
         self.assertEqual((record.cost_usd_est, record.tokens_in), (usd, tokens))
-        self.assertEqual(record.usage["usage_source"], source)
+        self.assertEqual(record.usage.get("usage_source"), source)
+        self.assertEqual(record.usage == {}, source is None)
         self.assertEqual((record.cost_source, other.cost_source), ("none", "configured"))
         self.assertIn("≥1.0000 |", card)
         self.assertIn("cost recorded on 1 of 2 runs", card)
@@ -991,9 +1012,7 @@ class TestRunner(OpencodeCase):
         no_cost = STARTED + json.dumps({"type": "step_finish", "part": {"reason": "stop"}}) + "\n"
         cases = {
             "an attempt that gave no number": (done(error_stream(status=503), 1), priced),
-            "a step that was cut off": (
-                subprocess.TimeoutExpired(["oc"], 7, output=finished + STARTED),
-            ),
+            "a step that was cut off": (done(finished + STARTED),),
             "a step that gave no cost": (done(finished + no_cost),),
             "a step cut off before another": (
                 done(STARTED + step_stream("a", tokens=2, cost=0.5)),
@@ -1026,6 +1045,27 @@ class TestRunner(OpencodeCase):
         record, said = self.run_all(self.attempt(done(step_stream("a")), *rows))
         self.assertEqual((record.cost_source, said), ("configured", []))
 
+    def test_a_process_stopped_before_its_run_ended_is_part_of_the_cost(self):
+        # opencode writes a step_start only when the provider begins to answer, so a request may be
+        # waiting after a step that asked for a tool, and nothing in the stream shows it.
+        first = step_stream("a", reason="tool-calls", tokens=9, cost=0.5)
+        ends = {
+            "timed out in a later step": subprocess.TimeoutExpired(
+                ["oc"], 7, output=first + STARTED
+            ),
+            "killed in a later step": done(first + STARTED, 1),
+            "timed out between two steps": subprocess.TimeoutExpired(["oc"], 7, output=first),
+            "killed between two steps": done(first, 1),
+        }
+        for name, end in ends.items():
+            for source, call in {
+                "store": self.attempt(end, session("s", 9, 9, cost=0.5), message("s", 5)),
+                "stream": end,
+            }.items():
+                with self.subTest(end=name, numbers=source):
+                    about = self.assert_part_of_the_cost(call, usd=0.5, tokens=9, source=source)
+                    self.assertIn("stopped before", about)
+
     def test_a_process_stopped_in_its_first_step_is_an_unknown_cost(self):
         ends = {
             "timed out in the step": subprocess.TimeoutExpired(["oc"], 7, output=STARTED),
@@ -1034,29 +1074,51 @@ class TestRunner(OpencodeCase):
             "killed before any output": done("", 1),
         }
         for name, end in ends.items():
-            with self.subTest(end=name):
-                about = self.assert_part_of_the_cost(
-                    self.attempt(end, session("s"), message("s", 5)),
-                    usd=0.0,
-                    tokens=0,
-                    source="store",
-                )
-                self.assertIn("first step", about)
+            for source, call in {
+                "store": self.attempt(end, session("s"), message("s", 5)),
+                None: end,
+            }.items():
+                with self.subTest(end=name, numbers=source):
+                    about = self.assert_part_of_the_cost(call, usd=0.0, tokens=0, source=source)
+                    self.assertIn("stopped before", about)
 
-    def test_an_attempt_stopped_in_its_first_step_after_a_priced_one(self):
-        failed = done(stream_of("one", step_stream(cost=0.5, error=error_stream(status=503))), 1)
-        one = session("one", 5, 5, cost=0.5)
-        for name, left in {"its session": (session("s"),), "none": ()}.items():
-            with self.subTest(left=name):
-                end = subprocess.TimeoutExpired(["oc"], 7, output=STARTED if left else "")
+    def test_an_attempt_that_was_stopped_beside_one_that_ended(self):
+        one, two = session("one", 5, 5, cost=0.5), session("two", 5, 5, cost=0.5)
+        priced = stream_of("one", step_stream(cost=0.5, tokens=5, error=error_stream(status=503)))
+        ended = done(stream_of("two", step_stream("b", cost=0.5, tokens=5)))
+        half = stream_of("one", step_stream("a", reason="tool-calls", cost=0.5, tokens=5))
+        cases = {
+            "the last": (done(priced, 1), subprocess.TimeoutExpired(["oc"], 7, output="")),
+            "the first": (done(half, 1, "ECONNRESET"), ended),
+        }
+        for name, (first, last) in cases.items():
+            with self.subTest(stopped=name):
+                rows = (one, two) if last is ended else (one,)
                 about = self.assert_part_of_the_cost(
-                    self.attempt(failed, one),
-                    self.attempt(end, one, *left),
-                    usd=0.5,
-                    tokens=5,
+                    self.attempt(first, one),
+                    self.attempt(last, *rows),
+                    usd=0.5 * len(rows),
+                    tokens=5 * len(rows),
                     source="store",
                 )
-                self.assertIn("first step", about)
+                self.assertIn("stopped before", about)
+
+    def test_a_process_that_reached_its_end_is_whole(self):
+        ends = {
+            "timed out after its last step": subprocess.TimeoutExpired(
+                ["oc"], 7, output=step_stream("a", tokens=9, cost=0.5)
+            ),
+            "a non-zero exit after it": done(step_stream("a", tokens=9, cost=0.5), 1),
+        }
+        for name, end in ends.items():
+            for source, call in {
+                "store": self.attempt(end, session("s", 9, 9, cost=0.5)),
+                "stream": end,
+            }.items():
+                with self.subTest(end=name, numbers=source):
+                    record, said = self.run_all(call)
+                    self.assertEqual(record.cost_source, "configured")
+                    self.assertEqual([w for w in said if "cost_source" in w], [])
 
     def test_totals_that_are_all_negative_are_no_known_zero(self):
         end = done(step_stream("a", tokens=0))
@@ -1071,29 +1133,29 @@ class TestRunner(OpencodeCase):
                 )
                 self.assertIn("negative", about)
 
-    def test_a_consumption_nobody_read_is_an_unknown_cost(self):
+    def test_a_consumption_nobody_read_is_an_empty_usage_and_an_unknown_cost(self):
         ends = {
             "an answer without a number": done(ANSWER_WITHOUT_A_NUMBER),
-            "an answer that says 0": done(step_stream("a", tokens=0)),
             "a failure without a number": done(error_stream(status=400), 1),
+            "a failure in its first step": done(fixture("error-404"), 1),
             "no output": done("", 1),
             "a call stopped before any output": subprocess.TimeoutExpired(["oc"], 7),
         }
         for name, end in ends.items():
             with self.subTest(end=name):
-                record, said = self.run_all(end)
-                self.assert_fell_back(record, said)
-                self.assertEqual((record.tokens_in, record.cost_usd_est), (0, 0.0))
-                self.assertEqual(record.cost_source, "none")
-                self.assertEqual(len([w for w in said if "cost_source=none" in w]), 1, said)
+                self.assert_nobody_read(*self.run_all(end))
+                self.assert_nobody_read(*self.run_all(self.attempt(end, "DROP TABLE session_v2")))
+
+    def test_a_stream_that_says_0_beside_no_store_is_an_unknown_cost(self):
+        record, said = self.run_all(done(step_stream("a", tokens=0)))
+        self.assert_fell_back(record, said)
+        self.assertEqual((record.cost_source, record.cost_usd_est), ("none", 0.0))
+        self.assertEqual(len([w for w in said if "cost_source=none" in w]), 1, said)
 
     def test_a_call_that_ended_by_itself_over_an_empty_store_is_a_known_zero(self):
         ends = {
             "an answer without a number": done(ANSWER_WITHOUT_A_NUMBER),
             "a failure it names": done(error_stream(status=400), 1),
-            "stopped after a step that says 0": subprocess.TimeoutExpired(
-                ["oc"], 7, output=step_stream("a", reason="tool-calls", tokens=0)
-            ),
             "a failure in its first step": done(fixture("error-404"), 1),
         }
         for name, end in ends.items():

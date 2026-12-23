@@ -70,14 +70,16 @@ versions are not part of this repository's history. Tags start at 0.8.0.
   three keys of its own: `reasoning_tokens`, `usage_source` (`store` or `stream`) and `sessions`.
   When the database cannot be read, has another shape or lacks a session that an attempt's event
   stream names, the numbers are the stream's, `usage_source` is `stream`, and a warning says why.
+  When neither gave a number, `usage` is empty.
   An arm can write to that database, so its texts are not passed on: a version other than the one
   the executable gave, or a model the providers file does not declare, is another shape too.
 - The `cost_source` of an opencode run is `none`, an unknown cost that the reports show as a floor,
   when what was read is known to be only part of what the run consumed: nothing could be read; the
   database holds less than an attempt's event stream; the event stream was used and an attempt or a
-  step of it has no cost; a session has tokens and no cost beside one that has a cost; or a process
-  was stopped in its first step and the database has nothing of it. The numbers read stay in the
-  row, and a warning says which it was.
+  step of it has no cost; a session has tokens and no cost beside one that has a cost; the database
+  has a negative number and none above 0; or a process was stopped, by its time limit or from
+  outside, before its event stream showed the end of its run, whatever its finished steps cost. The
+  numbers read stay in the row, and a warning says which it was.
 - A negative token count or cost from opencode counts as 0 and is named in the run row's
   `usage.anomalies`, a key present only then. The scorecard lists such runs with their arm, task and
   repeat under "Usage Anomalies", with the side the run's numbers come from, and

@@ -1218,6 +1218,12 @@ def _streamed(streams: Iterable[OpencodeStream]) -> tuple[dict[str, int], float]
     return tokens, sum((s.cost_usd or 0.0 for s in streams), 0.0)
 
 
+def _gave_a_number(stream: OpencodeStream) -> bool:
+    """Whether *stream* has a cost or a token count, a 0 or a negative one included."""
+    counts = dataclasses.astuple(stream.tokens)
+    return stream.cost_usd is not None or any(counts) or bool(stream.anomalies)
+
+
 def _read_consumed(call: _Call, version: str, attempts: Sequence[_Attempt]) -> StoreReading | None:
     """The reading of the call's store, or ``None``, with a warning, when it cannot stand for what
     every attempt consumed.
@@ -1244,12 +1250,14 @@ def _read_consumed(call: _Call, version: str, attempts: Sequence[_Attempt]) -> S
         if odd := sum(model not in declared for model in reading.assistant_models):
             raise StoreShapeError(f"{odd} of its steps name a model the providers file does not")
     except StoreShapeError as exc:
-        warnings.warn(
-            f"opencode's database could not be used: {exc}. The run's tokens and cost are those of "
-            "its event stream, which leaves out every session but the main one; recorded as "
-            "usage_source=stream",
-            stacklevel=2,
-        )
+        if any(_gave_a_number(a.stream) for a in attempts):
+            instead = (
+                "The run's tokens and cost are those of its event stream, which leaves out every "
+                "session but the main one; recorded as usage_source=stream"
+            )
+        else:
+            instead = "Its event stream gave no number either; recorded as an empty usage"
+        warnings.warn(f"opencode's database could not be used: {exc}. {instead}", stacklevel=2)
         return None
     if named[-1] is None and reading.top_session_id in named:
         # The only session is an earlier attempt's, and the last one left none.
@@ -1262,6 +1270,11 @@ def _read_consumed(call: _Call, version: str, attempts: Sequence[_Attempt]) -> S
 def _unread_part(reading: StoreReading | None, attempts: Sequence[_Attempt]) -> str | None:
     """Why the cost of a call is not all of what it consumed, or ``None`` when nothing says so."""
     streams = [a.stream for a in attempts]
+    # A stream shows the end of its run by a last step that finished with an answer. Without it a
+    # step may be open, or a request may wait: opencode writes a step's start only when the provider
+    # begins to answer.
+    if any(a.stopped and a.stream.is_error for a in attempts):
+        return "a process was stopped before its event stream showed the end of its run"
     if reading is None:
         tokens, cost = _streamed(streams)
         if any(s.cost_usd is None or s.unpriced_steps for s in streams):
@@ -1273,9 +1286,8 @@ def _unread_part(reading: StoreReading | None, attempts: Sequence[_Attempt]) -> 
         return None
     sessions = reading.sessions
     tokens, cost = _stored(sessions)
-    named = {s.native_session_id for s in streams}
     # Session by session: a child's or a fork's tokens are in no stream, and would hide a gap.
-    for id in named:
+    for id in {s.native_session_id for s in streams}:
         seen, seen_cost = _streamed(s for s in streams if s.native_session_id == id)
         kept, kept_cost = _stored(s for s in sessions if id is None or s.id == id)
         less = seen_cost > kept_cost and not math.isclose(seen_cost, kept_cost, rel_tol=1e-9)
@@ -1283,13 +1295,6 @@ def _unread_part(reading: StoreReading | None, attempts: Sequence[_Attempt]) -> 
             return "its database holds less than its event stream gave"
     if cost and any(any(t.values()) and not c for t, c in (_stored([s]) for s in sessions)):
         return "its database has a session with tokens and no cost beside one with a cost"
-    for attempt in attempts:
-        if attempt.stopped and attempt.stream.cost_usd is None:
-            id = attempt.stream.native_session_id
-            left = [s for s in sessions if (s.id not in named if id is None else s.id == id)]
-            left_tokens, left_cost = _stored(left)
-            if not left_cost and not any(left_tokens.values()):
-                return "a process was stopped in its first step, of which its database has nothing"
     if reading.anomalies and not cost and not any(tokens.values()):
         return "every number its database gives is 0 or negative"
     return None
@@ -1306,7 +1311,8 @@ def _build_record(
 ) -> RunRecord:
     """The record of a call: tokens and cost of every attempt, turns, model and text of the last.
 
-    The numbers are the store's when it can be read, and else the streams'. A cost that is known to
+    The numbers are the store's when it can be read, and else the streams'; ``usage`` is empty when
+    neither gave one, so that nobody takes it for a consumption of 0. A cost that is known to
     be only a part keeps its number, and ``cost_source`` says that the whole is unknown.
     """
     streams = [a.stream for a in attempts]
@@ -1319,7 +1325,7 @@ def _build_record(
         usage = {**tokens, "usage_source": "store", "sessions": len(reading.sessions)}
     else:
         tokens, cost = _streamed(streams)
-        if streams:
+        if any(_gave_a_number(s) for s in streams):
             usage = {**tokens, "usage_source": "stream"}
     anomalies = [f"store, {a}" for a in (reading.anomalies if reading is not None else ())]
     anomalies += [
