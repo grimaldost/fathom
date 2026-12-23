@@ -1027,16 +1027,21 @@ def run_matrix(
     else:
         to_verify = [sc for sc in resolved_scenarios if _arming.needs_verification(sc)]
         probe = arming_probe
+        unprovable = None
         if probe is None and to_verify:
             # Constructed only when there is something to prove, so a matrix of
             # plain control arms builds no probe and spawns nothing.
             probe = _AdapterArmingProbes(credential_store=credential_store)
-        if to_verify:
-            print(
-                f"arming: verifying {len(to_verify)} treatment arm(s) on real spawns...",
-                file=_out,
-            )
-        armed_ok, arming_report = _arming.verify_all(resolved_scenarios, probe)
+            unprovable = _unprovable_arms_report(to_verify)
+        if unprovable is not None:
+            armed_ok, arming_report = False, unprovable
+        else:
+            if to_verify:
+                print(
+                    f"arming: verifying {len(to_verify)} treatment arm(s) on real spawns...",
+                    file=_out,
+                )
+            armed_ok, arming_report = _arming.verify_all(resolved_scenarios, probe)
         if arming_report:
             print(arming_report, file=_out)
         if not armed_ok:
@@ -1431,8 +1436,36 @@ class _AdapterArmingProbes:
         if spec is None or spec.make_arming_probe is None:
             return _empty_observation(f"adapter {name!r} has no arming probe; nothing was spawned")
         if name not in self._probes:
-            self._probes[name] = spec.make_arming_probe(credential_store=self._credential_store)
+            store = self._credential_store if spec.needs_claude_seat else None
+            self._probes[name] = spec.make_arming_probe(credential_store=store)
         return self._probes[name].observe(scenario)
+
+
+def _unprovable_arms_report(to_verify: Sequence[ResolvedScenario]) -> str | None:
+    """The failed arming report when an arm's adapter has no probe, else ``None``.
+
+    Asked before any probe runs: one such arm already fails the check, and a probe of
+    another arm is a paid spawn that could not change that. The arms left unprobed are
+    named as such, since nothing is known about them.
+    """
+    from fathom.adapters.registry import ADAPTERS
+
+    def _has_probe(scenario: ResolvedScenario) -> bool:
+        spec = ADAPTERS.get(scenario.adapter)
+        return spec is not None and spec.make_arming_probe is not None
+
+    unprovable = [sc for sc in to_verify if not _has_probe(sc)]
+    if not unprovable:
+        return None
+    _, report = _arming.verify_all(unprovable, _AdapterArmingProbes())
+    lines = [
+        f"arming: {len(unprovable)} treatment arm(s) cannot be proven armed; no probe was spawned",
+        report,
+    ]
+    others = [sc.name for sc in to_verify if _has_probe(sc)]
+    if others:
+        lines.append(f"  not probed, the check had already failed: {', '.join(others)}")
+    return "\n".join(lines)
 
 
 def _default_executor_factory(
@@ -1473,11 +1506,17 @@ def _default_runner_factory(
     max_budget_usd: float | None = None,
     credential_store: Any | None = None,
 ) -> Any:
-    """The runner of *scenario*'s adapter; an unknown one raises, as an unknown strategy does."""
+    """The runner of *scenario*'s adapter; an unknown one raises, as an unknown strategy does.
+
+    ``credential_store`` holds the Claude login, so only an adapter that uses it is given it.
+    """
     from fathom.adapters.registry import adapter_for
 
-    return adapter_for(scenario).make_runner(
-        scenario, max_budget_usd=max_budget_usd, credential_store=credential_store
+    spec = adapter_for(scenario)
+    return spec.make_runner(
+        scenario,
+        max_budget_usd=max_budget_usd,
+        credential_store=credential_store if spec.needs_claude_seat else None,
     )
 
 
@@ -2100,7 +2139,8 @@ def _refuse_unrunnable_arms(scenarios: Sequence[ResolvedScenario]) -> bool:
     """Print one error per arm no adapter can run as declared; True when there was one.
 
     An arm with an unknown ``adapter``, or with a table its adapter does not support, would
-    be scored as something other than what its file declares.
+    be scored as something other than what its file declares; one with a tool rule that is
+    not a string could not be spawned at all.
     """
     from fathom.adapters.registry import refusal
 
@@ -2217,9 +2257,14 @@ def _cmd_verify_arming(args: argparse.Namespace) -> int:
     if not declaring:
         return EXIT_OK
 
-    print("\nspawning one cheap probe per declaring arm...\n")
-    ok, report = _arming.verify_all(scenarios, _AdapterArmingProbes())
-    print(report)
+    unprovable = _unprovable_arms_report(declaring)
+    if unprovable is not None:
+        ok = False
+        print(f"\n{unprovable}")
+    else:
+        print("\nspawning one cheap probe per declaring arm...\n")
+        ok, report = _arming.verify_all(scenarios, _AdapterArmingProbes())
+        print(report)
     print("\nARMING RESULT:", "ALL VERIFIED" if ok else "SOME ARMS ARE NOT ARMED")
     return EXIT_OK if ok else EXIT_UNARMED
 

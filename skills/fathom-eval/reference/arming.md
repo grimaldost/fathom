@@ -95,8 +95,8 @@ What `fathom run` does with a faulty arm file:
 - An unknown `adapter` refuses `fathom run` (including `--dry-run`) and `fathom verify-arming`
   with exit 1, before anything is planned or spawned: `error: scenario 'nudge' has unknown
   adapter 'claude'; known: claude-cli`. So does a treatment table, or a tool rule with a
-  specifier (`Bash(python:*)`), that the arm's adapter does not support; `claude-cli` supports
-  them all.
+  specifier (`Bash(python:*)`), that the arm's adapter does not support (`claude-cli` supports
+  them all), and an `allowed` or `disallowed` entry that is not a string.
 - A `comparator` that names no loaded arm, names the arm itself, or forms a cycle ("Comparator",
   below) also stops the run (including `--dry-run`).
 
