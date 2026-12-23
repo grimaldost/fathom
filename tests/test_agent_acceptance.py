@@ -20,7 +20,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from typing import ClassVar
 from unittest import mock
@@ -30,8 +32,7 @@ sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(REPO / "tools"))
 
 import agent_acceptance as acc  # noqa: E402
-
-from fathom.adapters.claude_cli import pid_alive  # noqa: E402
+from held_child import HeldChild  # noqa: E402
 
 CACHE = "C:\\home\\.claude\\plugins\\cache\\fathom\\fathom\\0.8.0"
 
@@ -1492,6 +1493,8 @@ class SubjectProcessTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
+        self.child = HeldChild()
+        self.addCleanup(self.child.close)
 
     def _run(
         self, code: str, timeout_s: float, program: str = sys.executable, **kwargs: object
@@ -1508,6 +1511,22 @@ class SubjectProcessTests(unittest.TestCase):
             **kwargs,  # type: ignore[arg-type]
         )
 
+    def _run_held(self, *, timeout_s: float, watch: Callable[[], str | None]) -> acc.SubjectRun:
+        """A subject that never finishes by itself: the held child, polled every 10 ms."""
+        program, *args = self.child.argv
+        return acc.run_subject(
+            program,
+            ["claude", *args],
+            prompt="the goal",
+            cwd=self.tmp,
+            env=dict(os.environ),
+            transcript=self.tmp / "transcript.jsonl",
+            stderr=self.tmp / "stderr.txt",
+            timeout_s=timeout_s,
+            watch=watch,
+            poll_s=0.01,
+        )
+
     def test_the_prompt_goes_on_stdin_and_stdout_is_the_transcript(self) -> None:
         run = self._run("import sys; print(sys.stdin.read().upper())", timeout_s=60)
         self.assertEqual(run.exit_code, 0)
@@ -1516,37 +1535,58 @@ class SubjectProcessTests(unittest.TestCase):
         self.assertEqual(transcript.strip(), "THE GOAL")
 
     def test_a_subject_past_the_wall_clock_is_killed(self) -> None:
-        run = self._run("import time; time.sleep(120)", timeout_s=1)
+        """The clock the limit is read from is the test's: it passes the limit once the
+        subject is known to run. The subject never finishes by itself."""
+        now = [0.0]
+
+        def watch() -> str | None:
+            if now[0]:
+                return "still running past the limit"
+            self.child.wait_running()
+            now[0] = 3601.0
+            return None
+
+        with mock.patch.object(acc, "time", types.SimpleNamespace(monotonic=lambda: now[0])):
+            run = self._run_held(timeout_s=3600, watch=watch)
         self.assertTrue(run.timed_out)
-        self.assertLess(run.wall_s, 60)
+        self.assertIsNone(run.killed)
+        self.assertEqual(run.wall_s, 3601.0)
+        self.assertTrue(self.child.stopped(), "the subject outlived its limit")
 
     def test_a_watch_that_sees_too_much_spend_stops_the_subject(self) -> None:
+        """The clock stands still, so only the watch can stop this subject."""
         seen: list[int] = []
 
         def watch() -> str | None:
+            self.child.wait_running()
             seen.append(1)
-            return "over the limit" if len(seen) >= 2 else None
+            if len(seen) > 2:
+                raise AssertionError("the subject ran on past the reason to stop it")
+            return "over the limit" if len(seen) == 2 else None
 
-        run = self._run("import time; time.sleep(120)", timeout_s=60, watch=watch, poll_s=0.2)
+        with mock.patch.object(acc, "time", types.SimpleNamespace(monotonic=lambda: 0.0)):
+            run = self._run_held(timeout_s=3600, watch=watch)
         self.assertEqual(run.killed, "over the limit")
         self.assertFalse(run.timed_out)
-        self.assertLess(run.wall_s, 30)
+        self.assertTrue(self.child.stopped(), "the subject outlived the reason to stop it")
 
     def test_what_the_subject_leaves_running_dies_with_it(self) -> None:
-        """A background child (a `fathom run` left behind) does not outlive the subject."""
-        pid_file = self.tmp / "child.pid"
+        """A background child (a `fathom run` left behind) does not outlive the subject.
+
+        The subject starts it after reading its prompt and exits once it runs, so the
+        harness has taken charge of the subject by then. The base interpreter, because a
+        virtual environment's `python.exe` is a launcher on Windows: the subject proper
+        would be its child, started before the harness could take charge of it."""
         code = (
-            "import subprocess, sys; "
-            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)']); "
-            f"open({str(pid_file)!r}, 'w').write(str(p.pid))"
+            "import subprocess, sys; sys.stdin.read(); "
+            f"p = subprocess.Popen({self.child.argv!r}, stdout=subprocess.PIPE); "
+            "p.stdout.readline()"
         )
-        run = self._run(code, timeout_s=60)
+        python = getattr(sys, "_base_executable", None) or sys.executable
+        run = self._run(code, timeout_s=300, program=python)
         self.assertEqual(run.exit_code, 0)
-        child = int(pid_file.read_text())
-        deadline = time.monotonic() + 10
-        while pid_alive(child) and time.monotonic() < deadline:
-            time.sleep(0.2)
-        self.assertFalse(pid_alive(child))
+        self.child.wait_running()
+        self.assertTrue(self.child.stopped(), "the background child outlived the subject")
 
     def test_a_program_that_cannot_start_leaves_no_stream(self) -> None:
         run = self._run("", timeout_s=5, program=str(self.tmp / "no-such-program"))
@@ -1585,7 +1625,6 @@ class GitStateTests(unittest.TestCase):
             _write(root / "report" / "scorecard-a.md", "one\n")
             before = acc.git_state(root)
             self.assertEqual([p for p, _, _ in before.ignored], ["report/scorecard-a.md"])
-            time.sleep(0.05)
             _write(root / "report" / "scorecard-a.md", "two, longer\n")
             after = acc.git_state(root)
             self.assertEqual(before.status, after.status)  # git status alone misses it
