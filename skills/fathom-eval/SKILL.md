@@ -139,8 +139,10 @@ fathom validate <bank> [--strict]
 # 2. Free: arms, trial count, worst-case USD ceiling, resume state. Spawns nothing.
 fathom run <bank> --dry-run [--repeats K] [--scenarios-dir DIR]
 
-# 3. $3.90 at most with retries: the real-spawn go/no-go gate. Expect "SMOKE RESULT: ALL PASS".
-#    It reads no data root. --max-run-usd USD refuses to start below that worst case.
+# 3. A few cents as a rule, $3.90 at the very most: the real-spawn go/no-go gate. Expect
+#    "SMOKE RESULT: ALL PASS". It checks this machine, not the bank, and is not part of the
+#    measurement's ceiling, which the plan prints. It reads no data root.
+#    Optional: --max-run-usd USD, 3.90 or more, states a ceiling for it.
 fathom smoke
 
 # 3b. Optional, a little: prove each treatment arm's injection reaches a live spawn.
