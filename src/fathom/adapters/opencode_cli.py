@@ -20,9 +20,10 @@ What keeps an arm from being anything but what its file declares:
 * only the release all of this was measured on (:data:`MEASURED_VERSIONS`), asked of the
   executable before a call's first prompt.
 
-A refusal is an infrastructure outcome and spawns nothing. ``fathom run`` makes the same checks
-before it plans (:func:`opencode_preflight`), and refuses there what it can see without a
-workspace.
+A refusal is an infrastructure outcome, and no model call is made once it stands. It may still
+follow a process: a refused version has started ``--version``, and a refusal between attempts
+comes after the attempts already made. ``fathom run`` makes the same checks before it plans
+(:func:`opencode_preflight`), and refuses there what it can see without a workspace.
 
 The behaviour described here was measured on opencode 2.2.5, the version of the recorded streams
 under ``tests/fixtures/opencode/``. Stdlib only; the subprocess boundary is injectable.
@@ -471,8 +472,11 @@ class PrivateHome:
 
         Run before every spawn: an attempt can have left configuration, agents or plugins there
         for the next one. The database stays because it holds what each attempt consumed.
-        ``OSError`` when something cannot be cleared.
+        ``OSError`` when something cannot be cleared, or when the home itself is now a link.
         """
+        # First: through a link in the home's place, everything below would act on what is behind.
+        if _is_link(self.path):
+            raise OSError(f"{self.path} was replaced by a link")
         # Top down, so that a link left in place of a folder is gone before anything under it is
         # touched.
         for folder in (self.xdg, self.xdg / "data"):
@@ -984,8 +988,9 @@ class OpencodeCliRunner:
     ) -> RunRecord:
         """Run ``prompt`` in ``workspace`` under ``scenario``; return a RunRecord.
 
-        A refusal is an infrastructure record and spawns nothing. The private home, which every
-        attempt of the call shares, is removed however the call ends.
+        A refusal is an infrastructure record, and no model call follows it. The private home,
+        which every attempt of the call shares, is removed however the call ends; one that cannot
+        be removed stays, and a warning names it.
         """
         home: str | None = None
         try:
@@ -1007,6 +1012,11 @@ class OpencodeCliRunner:
         finally:
             if home is not None:
                 _remove_tree(home)
+                if os.path.lexists(home):
+                    warnings.warn(
+                        f"the private home {home} could not be removed and is left there",
+                        stacklevel=2,
+                    )
 
     # -- internals ----------------------------------------------------------
 
