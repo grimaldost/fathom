@@ -565,6 +565,9 @@ class TestArmRefusal(OpencodeCase):
                 "HOME",
                 "UserProfile",
                 "PWD",
+                "NO_PROXY",
+                "no_proxy",
+                "No_Proxy",
             )
         },
     }
@@ -880,10 +883,57 @@ class TestEnvironment(OpencodeCase):
         self.assertEqual({n: env[n] for n in folders}, {n: str(f) for n, f in folders.items()})
         self.assertEqual(self.home.parent.resolve(), folders["TMPDIR"])
 
+    def test_a_host_proxy_never_carries_a_loopback_request(self):
+        proxies = dict.fromkeys(
+            ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"), "http://proxy.example:1"
+        )
+        self.patch_env(**proxies, NO_PROXY="intranet.example")
+        env = self._env()
+        self.assertEqual({name: env[name] for name in proxies}, proxies)
+        exceptions = {value for name, value in env.items() if name.upper() == "NO_PROXY"}
+        self.assertEqual(exceptions, {"intranet.example,127.0.0.1,localhost,::1"})
+
+    def test_the_exception_is_there_on_a_host_without_a_list(self):
+        for name in [n for n in os.environ if n.upper() == "NO_PROXY"]:
+            os.environ.pop(name)
+        self.assertEqual(self._env()["NO_PROXY"], "127.0.0.1,localhost,::1")
+
     def test_the_applications_folders_are_left_as_they_are(self):
         self.patch_env(APPDATA="C:/a", LOCALAPPDATA="C:/b")
         env = self._env()
         self.assertEqual((env["APPDATA"], env["LOCALAPPDATA"]), ("C:/a", "C:/b"))
+
+
+class TestProxyException(unittest.TestCase):
+    """The rule for both systems: Windows has one variable, the others may have two."""
+
+    LOOPBACK = "127.0.0.1,localhost,::1"
+
+    def test_the_hosts_list_is_kept_whichever_spelling_it_came_in(self):
+        cases = {
+            "no list": ({}, self.LOOPBACK),
+            "upper case": ({"NO_PROXY": "a.example"}, f"a.example,{self.LOOPBACK}"),
+            "lower case": ({"no_proxy": "a.example"}, f"a.example,{self.LOOPBACK}"),
+            "both, different": (
+                {"no_proxy": "b.example", "NO_PROXY": "a.example"},
+                f"b.example,a.example,{self.LOOPBACK}",
+            ),
+            "both, the same": (
+                {"NO_PROXY": "a.example", "no_proxy": "a.example"},
+                f"a.example,{self.LOOPBACK}",
+            ),
+            "part of it already there": (
+                {"NO_PROXY": " localhost , a.example,,a.example"},
+                "localhost,a.example,127.0.0.1,::1",
+            ),
+            "an empty list": ({"NO_PROXY": ""}, self.LOOPBACK),
+        }
+        for name, (host, expected) in cases.items():
+            for one_name in (True, False):
+                with self.subTest(host=name, one_name=one_name):
+                    env = opencode_cli._except_loopback({"PATH": "x", **host}, one_name=one_name)
+                    names = {"NO_PROXY"} if one_name else {"NO_PROXY", "no_proxy"}
+                    self.assertEqual(env, {"PATH": "x", **dict.fromkeys(names, expected)})
 
 
 # ---------------------------------------------------------------------------
@@ -1207,7 +1257,8 @@ import json, os, pathlib, sys
 here = pathlib.Path.cwd()
 (here / "seen-input").write_bytes(sys.stdin.buffer.read())
 content = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
-seen = {"argv": sys.argv, "names": sorted(os.environ), "content": content}
+proxies = {k: v for k, v in os.environ.items() if k.upper().endswith("_PROXY")}
+seen = {"argv": sys.argv, "names": sorted(os.environ), "content": content, "proxies": proxies}
 (here / "seen.json").write_text(json.dumps(seen), encoding="utf-8")
 sys.stdout.buffer.write((here / "replay").read_bytes())
 """
@@ -1242,6 +1293,8 @@ class TestRealProcess(OpencodeCase):
             OPENCODE_PERMISSION='{"*": "allow"}',
             CLAUDE_PROJECT_DIR="C:/x",
             OTHER_API_KEY="x",
+            HTTP_PROXY="http://proxy.example:1",
+            NO_PROXY="intranet.example",
         )
         line = "a line, caf\u00e9 \u65e5\u672c\u8a9e \U0001f9ea \u2028 \r and \r\n and \n"
         prompt = (line * (100_000 // len(line) + 1))[:100_000]
@@ -1265,6 +1318,9 @@ class TestRealProcess(OpencodeCase):
         )
         self.assertEqual({n for n in names if n.startswith("FATHOM_")}, set())
         self.assertNotIn("OTHER_API_KEY", names)
+        self.assertEqual(seen["proxies"]["HTTP_PROXY"], "http://proxy.example:1")
+        exceptions = {v for k, v in seen["proxies"].items() if k.upper() == "NO_PROXY"}
+        self.assertEqual(exceptions, {"intranet.example,127.0.0.1,localhost,::1"})
 
     def test_a_timeout_stops_the_whole_process_tree(self):
         replay = fixture("killed").encode()

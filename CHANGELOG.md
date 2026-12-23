@@ -49,12 +49,13 @@ versions are not part of this repository's history. Tags start at 0.8.0.
   `shell`, everything else being denied. `[context]` and `[env]` are supported, except that
   `[env]` may not set the variables that configure opencode or name its home; `[plugins]`,
   `[settings]` and tool specifiers are refused. Each call gets a private home that is removed
-  afterwards, and no `OPENCODE_*`, `XDG_*` or `CLAUDE_*` variable of the host. A run is refused
-  while opencode configuration (`opencode.json`, `opencode.jsonc`, `.opencode`, `.agents`) lies in
-  the workspace, in a folder above it or in the machine's own opencode folder. No per-spawn cap is
-  enforced, and `cost_source` is `configured` when opencode priced the tokens from the prices in
-  the providers file. An arm with a `[context]` cannot be proven armed yet, so it needs
-  `--skip-arming-check`.
+  afterwards, and no `OPENCODE_*`, `XDG_*` or `CLAUDE_*` variable of the host; a host proxy is
+  inherited with this machine added to its `NO_PROXY` list, which `[env]` may not set. A run is
+  refused while opencode configuration (`opencode.json`, `opencode.jsonc`, `.opencode`, `.agents`)
+  lies in the workspace, in a folder above it or in the machine's own opencode folder. No
+  per-spawn cap is enforced, and `cost_source` is `configured` when opencode priced the tokens
+  from the prices in the providers file. An arm with a `[context]` cannot be proven armed yet, so
+  it needs `--skip-arming-check`.
 
 ## [0.14.0] - 2026-12-07
 
