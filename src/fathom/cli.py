@@ -480,12 +480,36 @@ def _trial_ceiling_usd(
     return _DEFAULT_SPAWN_BUDGET_USD
 
 
+def _ceiling_text(
+    cells: Sequence[tuple[ResolvedScenario, Task]], max_budget_usd: float | None
+) -> str:
+    """The ceiling of *cells*, one trial each, and how many of them no cap bounds.
+
+    The count stands beside the figure because the sum alone would read as a bound on every
+    trial it is printed for. Nothing is added when every trial has a cap.
+    """
+    from fathom.adapters.registry import ADAPTERS
+
+    text = f"${sum(_trial_ceiling_usd(sc, task, max_budget_usd) for sc, task in cells):.2f}"
+    uncapped = sum(
+        sc.adapter in ADAPTERS and not ADAPTERS[sc.adapter].enforces_spawn_cap for sc, _ in cells
+    )
+    return f"{text} (leaves out {uncapped} trials without a cap)" if uncapped else text
+
+
 def _uncapped_adapter_lines(scenarios: Sequence[ResolvedScenario]) -> list[str]:
     """One plan line per adapter of *scenarios* that enforces no per-spawn cap."""
     from fathom.adapters.registry import ADAPTERS
 
+    def _line(name: str) -> str:
+        if ADAPTERS[name].provider_rule == "loopback-only":
+            rest = "this release runs them only against loopback providers"
+        else:
+            rest = "the dollar ceiling leaves them out"
+        return f"{name} arms: no per-spawn cap is enforced; {rest}"
+
     return [
-        f"{name} arms: no per-spawn cap is enforced; the dollar ceiling leaves them out"
+        _line(name)
         for name in dict.fromkeys(sc.adapter for sc in scenarios)
         if name in ADAPTERS and not ADAPTERS[name].enforces_spawn_cap
     ]
@@ -500,6 +524,7 @@ _MIN_MODEL_ROWS = 5
 class _TrialCost:
     """What one completed trial in the ledger cost: the sum of its run rows' ``cost_usd_est``."""
 
+    adapter: str
     strategy: str
     model: str
     usd: float
@@ -536,7 +561,6 @@ def _one_more_repeat_lines(
     if not top:
         return []
     cells = [(sc, task) for sc in scenarios for task in tasks]
-    ceiling = sum(_trial_ceiling_usd(sc, task, max_budget_usd) for sc, task in cells)
     uneven = len(top) < len(cells) or len(set(top.values())) > 1
     lead = "at least one more repeat" if uneven else "one more repeat"
     note = (
@@ -545,7 +569,7 @@ def _one_more_repeat_lines(
         else ("one per arm and task")
     )
     one_more = (
-        f"{lead}: ceiling ${ceiling:.2f} for {len(cells)} trials ({note}); "
+        f"{lead}: ceiling {_ceiling_text(cells, max_budget_usd)} for {len(cells)} trials ({note}); "
         f"plan it with --repeats {max(top.values()) + 2}"
     )
     counted = (
@@ -553,6 +577,17 @@ def _one_more_repeat_lines(
         "(all repeats; the scorecard counts these)"
     )
     return [one_more, counted]
+
+
+# The adapter that ran every arm before the value of ``adapter`` was checked.
+_FIRST_ADAPTER = "claude-cli"
+
+
+def _pricing_adapter(adapter: object) -> str:
+    """The adapter whose history *adapter* belongs to: a value no adapter has ran on `claude`."""
+    from fathom.adapters.registry import ADAPTERS
+
+    return adapter if isinstance(adapter, str) and adapter in ADAPTERS else _FIRST_ADAPTER
 
 
 def _history_trial_costs(
@@ -566,9 +601,10 @@ def _history_trial_costs(
     written before the trial row that closes them; a retried key therefore costs what its
     completed attempt cost, not what an errored attempt before it spent. A trial is left
     out, never counted as free, when it has no run rows or any run row says
-    ``cost_source == "none"`` (FATH-B79: a missing cost is a gap). Strategy and model come
-    from the trial row's ``config_preimage``, or from the one of ``scenarios`` with the
-    same ``config_hash`` when the row has none; a trial that names neither is left out.
+    ``cost_source == "none"`` (FATH-B79: a missing cost is a gap). Adapter, strategy and
+    model come from the trial row's ``config_preimage``, or from the one of ``scenarios``
+    with the same ``config_hash`` when the row has none; a trial that names no strategy or
+    model is left out.
     """
     from fathom import ledgerindex
 
@@ -596,23 +632,24 @@ def _history_trial_costs(
             continue
         if any(r.get("cost_source", "reported") == "none" for r in runs):
             continue
-        strategy = model = None
+        adapter = strategy = model = None
         try:
             preimage = json.loads(row.get("config_preimage") or "{}")
         except ValueError:
             preimage = {}
         if isinstance(preimage, dict):
             strategy, model = preimage.get("strategy"), preimage.get("model")
+            adapter = preimage.get("adapter")
         if not (strategy and model) and row.get("config_hash") in by_hash:
             sc = by_hash[row["config_hash"]]
-            strategy, model = sc.strategy, sc.model
+            adapter, strategy, model = sc.adapter, sc.strategy, sc.model
         if not (strategy and model):
             continue
         try:
             usd = sum(float(r.get("cost_usd_est") or 0.0) for r in runs)
         except (TypeError, ValueError):
             continue
-        out.append(_TrialCost(str(strategy), str(model), usd))
+        out.append(_TrialCost(_pricing_adapter(adapter), str(strategy), str(model), usd))
     return out
 
 
@@ -626,15 +663,24 @@ def _expected_spend_line(
     trials like these have cost in the same ledger. It is an estimate and gates nothing.
     A planned trial is priced at the median of its (strategy, model) group when that group
     holds at least ``_MIN_MODEL_ROWS`` trials, else at its strategy's median; a planned
-    strategy with no history is named and left out of the sum.
+    strategy with no history is named and left out of the sum. Each adapter's trials are
+    priced from that adapter's history alone: a trial that cost nothing on a local model says
+    nothing about one that Claude bills.
     """
-    if not planned or not history:
+    adapters = {_pricing_adapter(sc.adapter) for sc, _task, _repeat in planned}
+    history = [h for h in history if h.adapter in adapters]
+    if not history:
         return None
-    by_strategy: dict[str, list[float]] = {}
-    by_model: dict[tuple[str, str], list[float]] = {}
+
+    def _on(adapter: str) -> str:
+        return "" if adapter == _FIRST_ADAPTER else f" on {adapter}"
+
+    # Keyed (strategy, adapter) and (strategy, model, adapter), the order they are printed in.
+    by_strategy: dict[tuple[str, str], list[float]] = {}
+    by_model: dict[tuple[str, str, str], list[float]] = {}
     for h in history:
-        by_strategy.setdefault(h.strategy, []).append(h.usd)
-        by_model.setdefault((h.strategy, h.model), []).append(h.usd)
+        by_strategy.setdefault((h.strategy, h.adapter), []).append(h.usd)
+        by_model.setdefault((h.strategy, h.model, h.adapter), []).append(h.usd)
     median_of_strategy = {k: statistics.median(v) for k, v in by_strategy.items()}
     median_of_model = {
         k: statistics.median(v) for k, v in by_model.items() if len(v) >= _MIN_MODEL_ROWS
@@ -642,33 +688,35 @@ def _expected_spend_line(
 
     total = 0.0
     priced = 0
-    unpriced: dict[str, int] = {}
-    used_strategies: set[str] = set()
-    used_models: set[tuple[str, str]] = set()
+    unpriced: dict[tuple[str, str], int] = {}
+    used_strategies: set[tuple[str, str]] = set()
+    used_models: set[tuple[str, str, str]] = set()
     for sc, _task, _repeat in planned:
-        model_key = (sc.strategy, sc.model)
+        adapter = _pricing_adapter(sc.adapter)
+        strategy_key = (sc.strategy, adapter)
+        model_key = (sc.strategy, sc.model, adapter)
         if model_key in median_of_model:
             total += median_of_model[model_key]
             used_models.add(model_key)
-        elif sc.strategy in median_of_strategy:
-            total += median_of_strategy[sc.strategy]
+        elif strategy_key in median_of_strategy:
+            total += median_of_strategy[strategy_key]
         else:
-            unpriced[sc.strategy] = unpriced.get(sc.strategy, 0) + 1
+            unpriced[strategy_key] = unpriced.get(strategy_key, 0) + 1
             continue
         priced += 1
-        used_strategies.add(sc.strategy)
+        used_strategies.add(strategy_key)
 
     parts = [
-        f"{name} ${med:.2f} n={len(by_strategy[name])}"
-        for name, med in sorted(median_of_strategy.items())
-        if name in used_strategies
+        f"{key[0]}{_on(key[1])} ${med:.2f} n={len(by_strategy[key])}"
+        for key, med in sorted(median_of_strategy.items())
+        if key in used_strategies
     ] + [
-        f"{s}/{m} ${median_of_model[(s, m)]:.2f} n={len(by_model[(s, m)])}"
-        for s, m in sorted(used_models)
+        f"{key[0]}/{key[1]}{_on(key[2])} ${median_of_model[key]:.2f} n={len(by_model[key])}"
+        for key in sorted(used_models)
     ]
     gaps = "; ".join(
-        f"no history for strategy {name} ({count} planned trials)"
-        for name, count in sorted(unpriced.items())
+        f"no history for strategy {name}{_on(adapter)} ({count} planned trials)"
+        for (name, adapter), count in sorted(unpriced.items())
     )
     if not priced:
         return f"expected: not estimated; {gaps}; an estimate, not a cap"
@@ -917,7 +965,7 @@ def run_matrix(
     num_planned = len(planned)
     # Per TRIAL: a trial is bounded by the per-spawn cap actually in force, which
     # `_trial_ceiling_usd` derives.
-    ceiling_usd = sum(_trial_ceiling_usd(sc, task, max_budget_usd) for sc, task, _ in planned)
+    ceiling = _ceiling_text([(sc, task) for sc, task, _ in planned], max_budget_usd)
 
     # --- Print plan + ceiling BEFORE any spawn (spec §10 invariant) ---
     print(
@@ -949,8 +997,7 @@ def run_matrix(
             head = ", ".join(f"{sc.name}/{task.id} r{repeat}" for sc, task, repeat in planned[:6])
             print(f"first:    {head}{', ...' if num_planned > 6 else ''}", file=_out)
     print(
-        f"planned:  {num_planned} trials ({already_done} already done)"
-        f"  ceiling: ${ceiling_usd:.2f}",
+        f"planned:  {num_planned} trials ({already_done} already done)  ceiling: {ceiling}",
         file=_out,
     )
     for line in _uncapped_adapter_lines(resolved_scenarios):

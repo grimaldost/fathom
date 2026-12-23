@@ -22,14 +22,19 @@ Plan a fathom eval matrix without spawning or spending anything.
    plugin's lock file as shipped instead of rewriting it.
 3. Report the arm names the plan printed (each arm shows its name and config_hash
    prefix to distinguish forks from pools), the trial count (and how many are
-   already done), and the USD ceiling: planned trials × the per-spawn cap in force
-   (`--max-spawn-usd` if given, else $5).
+   already done), and the USD ceiling: the planned trials of adapters that enforce a
+   per-spawn cap × the cap in force (`--max-spawn-usd` if given, else $5). When arms of
+   an adapter without a cap are planned, the figure is followed by
+   `(leaves out N trials without a cap)`, and a line of its own names each such adapter:
+   `opencode-cli arms: no per-spawn cap is enforced; this release runs them only against
+   loopback providers`. Report both: the ceiling says nothing about those trials.
    When the bank's ledger already holds completed trials, the plan also prints one
    `expected:` line after the `planned:` line: the median cost per trial for the
    planned strategies (and per model where a group holds at least 5 trials), with
-   its trial count, and that median times the planned trials. Report it beside the
-   ceiling, as an estimate from this ledger's own history. It is not a cap, and no
-   run is refused or stopped by it. With no history, no line is printed.
+   its trial count, and that median times the planned trials. Each adapter's arms are
+   priced from that adapter's own trials (`on opencode-cli` marks its groups).
+   Report it beside the ceiling, as an estimate from this ledger's own history. It is
+   not a cap, and no run is refused or stopped by it. With no history, no line is printed.
    Every plan then prints one `replication:` line: the bank's `[plan]
    repeats_per_cell` (in `bank.toml`) against the repeats asked for. Report it
    whenever it says `directional`: the bank declares no plan, declares 1, or the
@@ -38,11 +43,11 @@ Plan a fathom eval matrix without spawning or spending anything.
    plan with exit 1 and an `error:` line naming the `bank.toml` and the fault.
    When nothing is planned (the bank is finished for the requested repeats), two more
    lines follow the `planned:` line: `one more repeat:` gives the ceiling of one more
-   trial per arm and task and the `--repeats` value that plans it ("at least one more"
-   when the cells hold different numbers of repeats), and `completed in the ledger for
-   these arms:` gives the count of completed trials across all repeats, which is the
-   count the scorecard uses. Report both, so the user can decide on one more repeat
-   without a second planning run.
+   trial per arm and task, with the same note when it leaves trials out, and the
+   `--repeats` value that plans it ("at least one more" when the cells hold different
+   numbers of repeats), and `completed in the ledger for these arms:` gives the count
+   of completed trials across all repeats, which is the count the scorecard uses.
+   Report both, so the user can decide on one more repeat without a second planning run.
 
 Guardrails to surface:
 - If the bank's arms live in a subdirectory of `scenarios/` (for example
