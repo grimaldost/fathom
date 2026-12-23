@@ -42,8 +42,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fathom.adapters.base import ExitStatus
-from fathom.adapters.claude_cli import env_for_agent_code, hidden_dirs
-from fathom.adapters.claude_cli import run_shell_bounded as _run_shell
+from fathom.adapters.isolation import env_for_agent_code, hidden_dirs
+from fathom.adapters.process import run_shell_bounded as _run_shell
 from fathom.strategies.base import PIN_STRONG, TrialResult, TrialStatus
 
 if TYPE_CHECKING:
@@ -94,7 +94,7 @@ GATE_STREAM_LOST = (
 # (:func:`mask_task_dir`), because that directory lies inside the data root.
 PLACEHOLDER_TASK_DIR = "${task_dir}"
 PLACEHOLDER_WORKSPACE = "${workspace}"
-# What a withheld directory (the data root, :func:`~fathom.adapters.claude_cli.hidden_dirs`)
+# What a withheld directory (the data root, :func:`~fathom.adapters.isolation.hidden_dirs`)
 # becomes in text the agent is shown. No placeholder names it, so it gets a plain mark.
 MASKED_DIR = "<withheld>"
 _FIX_PROMPT = (
@@ -566,14 +566,14 @@ class GatedSessionExecutor:
 
         The gate runs code the agent wrote, and what it prints goes back to the agent,
         so its environment is the one the agent's own spawn gets, less the config dir
-        (:func:`~fathom.adapters.claude_cli.env_for_agent_code`): no ``FATHOM_*``
+        (:func:`~fathom.adapters.isolation.env_for_agent_code`): no ``FATHOM_*``
         variable, which would name the arm and the data root, no inherited
         ``PWD`` / ``OLDPWD``, no value naming the data root (``PATH`` loses only
         its entries there), and none of the billing and API credential variables the
         spawn is denied. Everything else is kept.
 
         A gate that outlives :data:`_GATE_TIMEOUT_S` is stopped with every process
-        under it (:func:`~fathom.adapters.claude_cli.run_shell_bounded`), so a hung
+        under it (:func:`~fathom.adapters.process.run_shell_bounded`), so a hung
         test neither holds the matrix nor runs on into the next spawn and the verifier.
 
         The gate runs in the workspace the verifier scores, so whatever it creates

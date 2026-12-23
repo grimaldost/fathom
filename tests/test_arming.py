@@ -459,6 +459,190 @@ class ContextArmingTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# An arm proven by its configuration: an adapter whose calls announce nothing
+# ---------------------------------------------------------------------------
+
+
+class ConfigSourceTests(unittest.TestCase):
+    """``source == "config"``: what the call was configured with stands for the init event."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.body = Path(tmp.name) / "note.md"
+        self.body.write_text("a note\n", encoding="utf-8")
+        self.sc = make_scenario(
+            adapter="opencode-cli", context=ContextConfig(inject=str(self.body))
+        )
+
+    def _obs(self, **kw) -> arming.ArmingObservation:
+        base = {
+            "source": "config",
+            "init_present": False,
+            "argv": ("opencode", "run"),
+            "spawn_env": {"OPENCODE_CONFIG_CONTENT": "{}", "MODE": "strict"},
+            "config_dir_files": ("opencode.json",),
+            "context_path": "/home-of-the-call/context/note.md",
+            "context_sha": arming.file_sha256(self.body),
+        }
+        return make_obs(**{**base, **kw})
+
+    def _verdicts(self, sc: ResolvedScenario, obs: arming.ArmingObservation) -> list[tuple]:
+        return [(c.axis, c.ok) for c in arming.verify_arming(sc, obs)]
+
+    def test_a_context_is_armed_without_an_init_event(self) -> None:
+        checks = arming.verify_arming(self.sc, self._obs())
+        self.assertEqual([(c.axis, c.ok, c.level) for c in checks], [("context", True, "verified")])
+
+    def test_the_configuration_must_have_been_captured(self) -> None:
+        env = make_scenario(adapter="opencode-cli", env=EnvConfig(vars=(("MODE", "strict"),)))
+        for name, missing in {
+            "no file in the configuration folder": {"config_dir_files": ()},
+            "no per-call configuration": {"spawn_env": {"MODE": "strict"}},
+            "an empty per-call configuration": {
+                "spawn_env": {"MODE": "strict", "OPENCODE_CONFIG_CONTENT": ""}
+            },
+        }.items():
+            for sc in (self.sc, env):
+                with self.subTest(missing=name, axes=arming.declared_axes(sc)):
+                    self.assertEqual(self._verdicts(sc, self._obs(**missing)), [("probe", False)])
+
+    def test_an_init_event_does_not_stand_in_for_the_configuration(self) -> None:
+        obs = self._obs(init_present=True, config_dir_files=())
+        self.assertEqual(self._verdicts(self.sc, obs), [("probe", False)])
+
+    def test_a_context_that_is_not_the_declared_one_FAILS(self) -> None:
+        for name, fields in {
+            "no file named": {"context_path": None},
+            "a file that could not be read": {"context_sha": None},
+            "another content": {"context_sha": "0" * 64},
+        }.items():
+            with self.subTest(case=name):
+                self.assertEqual(self._verdicts(self.sc, self._obs(**fields)), [("context", False)])
+
+    def test_an_empty_body_FAILS(self) -> None:
+        self.body.write_bytes(b"")
+        obs = self._obs(context_sha=arming.file_sha256(self.body))
+        self.assertEqual(self._verdicts(self.sc, obs), [("context", False)])
+
+    def test_the_claude_flag_does_not_prove_a_configured_context(self) -> None:
+        argv = ("opencode", "--append-system-prompt-file", str(self.body))
+        obs = self._obs(context_path=None, argv=argv)
+        self.assertEqual(self._verdicts(self.sc, obs), [("context", False)])
+
+    def test_a_configured_path_does_not_prove_a_claude_context(self) -> None:
+        obs = self._obs(source="init", init_present=True)
+        self.assertEqual(self._verdicts(self.sc, obs), [("context", False)])
+
+    def test_plugins_and_settings_are_not_provable(self) -> None:
+        plugins = {"plugins": PluginsConfig(mount=("/p",))}
+        settings = {"settings": SettingsConfig(inject=str(self.body))}
+        for axis, fields in (("plugins", plugins), ("settings", settings)):
+            sc = make_scenario(adapter="opencode-cli", **fields)
+            # As good as an observation can look on both axes.
+            obs = self._obs(
+                plugins=({"name": "p", "path": "/p"},),
+                config_dir_files=("opencode.json", "settings.json"),
+                settings_sha=arming.file_sha256(self.body),
+            )
+            with self.subTest(axis=axis):
+                (check,) = arming.verify_arming(sc, obs)
+                self.assertEqual((check.axis, check.ok), (axis, False))
+                self.assertIn("not provable on adapter opencode-cli", check.detail)
+
+    def test_an_axis_that_is_not_provable_fails_beside_one_that_is(self) -> None:
+        sc = make_scenario(
+            adapter="opencode-cli",
+            plugins=PluginsConfig(mount=("/p",)),
+            settings=SettingsConfig(inject=str(self.body)),
+            env=EnvConfig(vars=(("MODE", "strict"),)),
+            context=ContextConfig(inject=str(self.body)),
+        )
+        self.assertEqual(
+            self._verdicts(sc, self._obs()),
+            [("plugins", False), ("settings", False), ("env", True), ("context", True)],
+        )
+
+    def test_a_variable_that_did_not_reach_the_call_FAILS(self) -> None:
+        sc = make_scenario(adapter="opencode-cli", env=EnvConfig(vars=(("OTHER", "1"),)))
+        self.assertEqual(self._verdicts(sc, self._obs()), [("env", False)])
+
+    def test_a_template_name_the_call_does_not_hold_FAILS(self) -> None:
+        sc = make_scenario(
+            adapter="opencode-cli", env=EnvConfig(vars=(("MODE", "${MY_TOOLS}/bin"),))
+        )
+        obs = self._obs(spawn_env={"OPENCODE_CONFIG_CONTENT": "{}", "MODE": "/bin"})
+        (check,) = arming.verify_arming(sc, obs)
+        self.assertFalse(check.ok, check.detail)
+        self.assertIn("NOT_IN_CALL=['MY_TOOLS']", check.detail)
+
+    def test_a_failed_probe_is_unknown(self) -> None:
+        (check,) = arming.verify_arming(self.sc, self._obs(spawn_ok=False, detail="refused"))
+        self.assertFalse(check.ok)
+        self.assertIn("refused", check.detail)
+        self.assertIn("arming is UNKNOWN", check.detail)
+
+    def test_a_source_that_is_not_known_proves_nothing(self) -> None:
+        for source in ("", "Config", "other"):
+            with self.subTest(source=source):
+                obs = self._obs(source=source, init_present=True)
+                self.assertEqual(self._verdicts(self.sc, obs), [("probe", False)])
+
+
+class InitSourceReportTests(unittest.TestCase):
+    """What an observation of a Claude arm reports, word for word."""
+
+    def test_an_observation_is_from_an_init_event_unless_it_says_otherwise(self) -> None:
+        self.assertEqual((make_obs().source, make_obs().context_path), ("init", None))
+
+    def test_a_template_name_the_spawn_does_not_hold_changes_nothing(self) -> None:
+        sc = make_scenario(env=EnvConfig(vars=(("MODE", "${MY_TOOLS}/bin"),)))
+        self.assertEqual(
+            arming.render_checks(
+                "arm", arming.verify_arming(sc, make_obs(spawn_env={"MODE": "/bin"}))
+            ),
+            "  arm:\n"
+            "    [PASS/verified] (env) declared env vars reach the spawn environment\n"
+            "           declared=['MODE']",
+        )
+
+    def test_the_report_of_a_missing_init_event(self) -> None:
+        sc = make_scenario(env=EnvConfig(vars=(("MODE", "strict"),)))
+        obs = make_obs(init_present=False, spawn_env={"MODE": "strict"})
+        self.assertEqual(
+            arming.render_checks("arm", arming.verify_arming(sc, obs)),
+            "  arm:\n"
+            "    [FAIL] (probe) arming probe observed an init event\n"
+            "           no init event in the probe stream \u2014 nothing about this arm's "
+            "configuration could be observed",
+        )
+
+    def test_the_report_of_a_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            body = Path(tmp) / "note.md"
+            body.write_bytes(b"a note\n")
+            sc = make_scenario(context=ContextConfig(inject=str(body)))
+            sha = arming.file_sha256(body) or ""
+            armed = make_obs(argv=("--append-system-prompt-file", "copy.md"), context_sha=sha)
+            head = "arm:\n    [{}] (context) injected context body reaches the spawn argv\n"
+            detail = (
+                "           argv_file={!r} declared={!r} body_bytes=7 observed_sha={} "
+                "expected_sha=" + sha[:12]
+            )
+            self.assertEqual(
+                arming.render_checks("arm", arming.verify_arming(sc, armed)),
+                "  " + head.format("PASS/verified") + detail.format("copy.md", str(body), sha[:12]),
+            )
+            self.assertEqual(
+                arming.render_checks("arm", arming.verify_arming(sc, make_obs())),
+                "  "
+                + head.format("FAIL")
+                + detail.format(None, str(body), "none")
+                + " \u2014 --append-system-prompt-file absent from the real argv",
+            )
+
+
+# ---------------------------------------------------------------------------
 # Whole-spawn failure modes
 # ---------------------------------------------------------------------------
 

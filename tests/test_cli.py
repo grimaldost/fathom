@@ -7,6 +7,8 @@ All executors/runners/stage/verifier are stubbed — no real spawns.
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import io
 import json
 import os
@@ -1391,6 +1393,62 @@ class ArmingGateTests(unittest.TestCase):
         )
         return code, executor
 
+    def test_an_opencode_arm_passes_the_gate_and_stays_out_of_the_ceiling(self) -> None:
+        from unittest import mock
+
+        from fathom.cli import EXIT_UNARMED
+
+        # The run loop leaves the stream folder of its last arm in the environment.
+        environ = mock.patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        note = Path(self._tmp) / "note.md"
+        note.write_text("a note\n", encoding="utf-8")
+        opencode = _make_scenario(
+            "nudge",
+            config_hash="b" * 64,
+            adapter="opencode-cli",
+            context=ContextConfig(inject=str(note)),
+        )
+        seen = {
+            "source": "config",
+            "init_present": False,
+            "spawn_env": {"OPENCODE_CONFIG_CONTENT": "{}"},
+            "config_dir_files": ("opencode.json",),
+            "context_path": "note.md",
+        }
+        for sha, expected in (
+            (hashlib.sha256(note.read_bytes()).hexdigest(), EXIT_OK),
+            ("0" * 64, EXIT_UNARMED),
+        ):
+            out, executor = io.StringIO(), StubExecutor()
+            with self.subTest(exit_code=expected):
+                code = run_matrix(
+                    self.bank,
+                    [_make_scenario("bare"), opencode],
+                    1,
+                    executor_factory=lambda sc, executor=executor: executor,
+                    runner_factory=lambda sc: StubRunner(),
+                    stage_task_fn=_stub_stage,
+                    verifier_fn=_stub_verifier,
+                    skip_bank_validation=True,
+                    ledger_dir=self.ledger_dir,
+                    arming_probe=self._Probe(self._obs(context_sha=sha, **seen)),
+                    dry_run=False,
+                    out=out,
+                )
+                text = out.getvalue()
+                self.assertEqual(code, expected, text)
+                self.assertIn(
+                    "opencode-cli arms: no per-spawn cap is enforced; this release runs them only "
+                    "against loopback providers\n",
+                    text,
+                )
+                if expected == EXIT_OK:
+                    self.assertIn("ceiling: $5.00 (leaves out 1 trial without a cap)\n", text)
+                    self.assertIn("arming: all declared treatments verified", text)
+                    shutil.rmtree(self.ledger_dir)
+
     def test_an_unarmed_treatment_arm_blocks_the_matrix(self) -> None:
         from fathom.cli import EXIT_UNARMED
         from fathom.scenario import EnvConfig
@@ -2087,7 +2145,8 @@ class StopVerbTests(unittest.TestCase):
         from fathom.runlock import RunLock
 
         lock = RunLock("stopme", lock_root=self.lock_root, label="test run")
-        lock.acquire(timeout_s=5.0, poll_s=0.02)
+        # The lock is free: the bound is only there against a hang.
+        lock.acquire(timeout_s=60.0, poll_s=0.02)
         self.addCleanup(lock.release)
         return lock
 
@@ -2633,13 +2692,16 @@ class UnloadableScenarioTests(unittest.TestCase):
     def test_verify_arming_refuses_before_it_builds_a_probe(self):
         from unittest import mock
 
+        from fathom.adapters.registry import ADAPTERS
+
         def _no_probe(*_a, **_k):
             raise AssertionError("verify-arming built a probe for a refused directory")
 
         for how in ("malformed", "missing plugin tree"):
             with self.subTest(how=how):
                 name = self._break(how)
-                with mock.patch("fathom.armingprobe.RealArmingProbe", _no_probe):
+                claude = dataclasses.replace(ADAPTERS["claude-cli"], make_arming_probe=_no_probe)
+                with mock.patch.dict(ADAPTERS, {"claude-cli": claude}):
                     code, _, err = self._main("verify-arming")
                 self.assertEqual(code, 1, err)
                 self.assertIn(f"error: scenario {name} could not be loaded:", err)
@@ -4057,6 +4119,403 @@ class TestReplicationPlan(_Base):
         self.assertEqual(len(_ledger.completed_keys("test-bank", ledger_dir=self.ledger_dir)), 2)
         _, text = _run_matrix(self.bank, [self.sc_a], 1, ledger_dir=self.ledger_dir, dry_run=True)
         self.assertIn("planned:  0 trials (2 already done)", text)
+
+
+# ---------------------------------------------------------------------------
+# Which adapter runs an arm: refusals, the Claude credential, pre-flights and arming probes
+# ---------------------------------------------------------------------------
+
+
+class AdapterSelectionTests(unittest.TestCase):
+    """`run` and `verify-arming` go by each arm's `adapter`, through the registry.
+
+    The Claude credential reader, the carried credential and the Claude spawn are replaced
+    by recorders for every test, so no test reaches a real credential or starts a CLI.
+    """
+
+    PLAN_WORDS = ("fathom run:", "planned:", "arms:", "verify-arming:")
+
+    def setUp(self):
+        from unittest import mock
+
+        import fathom.credentials as _credentials
+        import fathom.smoke as _smoke
+        from fathom.adapters.claude_cli import ClaudeCliRunner
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "fathom.toml").write_text("[data_root]\nschema = 1\n", encoding="utf-8")
+        task_dir = self.root / "tasks" / "b" / "t1"
+        task_dir.mkdir(parents=True)
+        (task_dir.parent / "bank.toml").write_text(
+            'name = "b"\ndataset_version = "1"\nholdout = []\n', encoding="utf-8"
+        )
+        (task_dir / "task.toml").write_text(
+            'id = "t1"\ninstruction = "x"\n[limits]\ntrial_timeout_s = 30\n'
+            '[verify]\nentry = "verify.py"\n',
+            encoding="utf-8",
+        )
+        (task_dir / "verify.py").write_text("print('{\"ok\": true}')", encoding="utf-8")
+        (self.root / "ledger").mkdir()
+        self.scenarios = self.root / "scenarios"
+        self.scenarios.mkdir()
+        (self.scenarios / "note.md").write_text("a note\n", encoding="utf-8")
+
+        self.events: list[str] = []
+        self.spawns: list[list[str]] = []
+        live = CredentialPreflightTests._credential()
+
+        def _read(*_a, **_k):
+            self.events.append("read credential")
+            return live
+
+        def _spawn(argv, **_k):
+            self.spawns.append(list(argv))
+            raise AssertionError("nothing here may spawn a CLI")
+
+        events = self.events
+        self.stores: list = []
+        stores = self.stores
+
+        class _Store:
+            def __enter__(self):
+                events.append("open store")
+                stores.append(self)
+                return self
+
+            def __exit__(self, *_exc):
+                return None
+
+            def write_back(self):
+                return types.SimpleNamespace(notable=False, detail="")
+
+        for patch in (
+            mock.patch.object(_smoke, "read_credential_status", _read),
+            mock.patch.object(_credentials, "CredentialStore", _Store),
+            mock.patch("fathom.adapters.claude_cli._subprocess_spawn", _spawn),
+            # The runner took its default spawn when it was defined, so it is replaced there too.
+            mock.patch.dict(ClaudeCliRunner.__init__.__kwdefaults__, {"spawn": _spawn}),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _arm(self, name: str, adapter: str = "claude-cli", extra: str = "", **keys) -> None:
+        strategy = keys.get("strategy", "single-session")
+        (self.scenarios / f"{name}.toml").write_text(
+            f'name = "{name}"\nadapter = {json.dumps(adapter)}\nmodel = "m"\n'
+            f'strategy = "{strategy}"\neffort = "high"\n'
+            f'[tools]\nsource = "none"\nallowed = {json.dumps(keys.get("allowed", ["Read"]))}\n'
+            f"{extra}",
+            encoding="utf-8",
+        )
+
+    def _register(self, name: str = "other-cli", **fields):
+        """Register a test adapter whose runner answers every prompt at no cost."""
+        from unittest import mock
+
+        from fathom.adapters.registry import ADAPTERS, AdapterSpec
+
+        def _make_runner(scenario, *, max_budget_usd, credential_store):
+            self.events.append(f"runner {scenario.name}")
+
+            class _Runner:
+                def execute(self, prompt, workspace, scenario, max_turns=None):
+                    return AdapterRunRecord(status=ExitStatus.OK, model_id="other", num_turns=1)
+
+            return _Runner()
+
+        base: dict = {
+            "name": name,
+            "make_runner": _make_runner,
+            "supports": frozenset({"context", "env"}),
+            "enforces_spawn_cap": False,
+            "default_spawn_cap_usd": None,
+            "needs_claude_seat": False,
+            "preflight": None,
+            "make_arming_probe": None,
+            "make_smoke_probes": None,
+            "provider_rule": None,
+        }
+        patch = mock.patch.dict(ADAPTERS, {name: AdapterSpec(**{**base, **fields})})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _run(self, *flags: str) -> tuple[int, str, str]:
+        argv = ["run", "b", "--repeats", "1", "--no-lock", "--skip-bank-validation", *flags]
+        return _call_main(["--home", str(self.root), *argv])
+
+    def _verify_arming(self) -> tuple[int, str, str]:
+        return _call_main(["--home", str(self.root), "verify-arming"])
+
+    def _rows(self) -> list[dict]:
+        path = self.root / "ledger" / "b.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def _assert_refused(self, *expected: str) -> None:
+        commands = {
+            "run --dry-run": lambda: self._run("--dry-run"),
+            "run": self._run,
+            "verify-arming": self._verify_arming,
+        }
+        for command, call in commands.items():
+            with self.subTest(command=command):
+                code, out, err = call()
+                self.assertEqual(code, 1, out + err)
+                for text in expected:
+                    self.assertIn(text, err)
+                for word in self.PLAN_WORDS:
+                    self.assertNotIn(word, out)
+                self.assertEqual((self.events, self.spawns, self._rows()), ([], [], []))
+
+    # -- refusals -----------------------------------------------------------
+
+    def test_an_unknown_adapter_is_refused_before_anything_is_planned(self):
+        self._arm("bare")
+        for value in ("nope", "claude", ""):
+            with self.subTest(adapter=value):
+                self._arm("typo", value, '[context]\ninject = "note.md"\n')
+                self._assert_refused(
+                    f"error: scenario 'typo' has unknown adapter '{value}'; known: claude-cli"
+                )
+
+    def test_an_arm_with_a_table_its_adapter_does_not_support_is_refused(self):
+        self._register()
+        self._arm("bare")
+        self._arm("treated", "other-cli", '[settings]\ninject = "note.md"\n')
+        self._arm("ruled", "other-cli", allowed=["Bash(python:*)"])
+        self._assert_refused(
+            "error: scenario 'treated' declares settings, which adapter 'other-cli' does not "
+            "support; supported: context, env",
+            "error: scenario 'ruled' declares tool_specifiers, which adapter 'other-cli' does "
+            "not support; supported: context, env",
+        )
+
+    def test_a_tool_rule_that_is_not_a_string_is_refused(self):
+        self._arm("bare")
+        self._arm("numbered", allowed=["Read", 1])
+        self._assert_refused(
+            "error: scenario 'numbered' has a tool rule that is not a string in [tools]: 1"
+        )
+
+    def test_every_refused_arm_is_named_with_an_unknown_strategy_too(self):
+        self._arm("one", "nope")
+        self._arm("two", "nada")
+        self._arm("three", strategy="single")
+        code, _, err = self._run("--dry-run")
+        self.assertEqual(code, 1)
+        self.assertIn("scenario 'one' has unknown adapter 'nope'", err)
+        self.assertIn("scenario 'two' has unknown adapter 'nada'", err)
+        self.assertIn("scenario 'three' has unknown strategy 'single'", err)
+
+    # -- the Claude credential ----------------------------------------------
+
+    def test_a_matrix_with_no_claude_arm_never_touches_the_claude_credential(self):
+        self._register()
+        self._arm("plain", "other-cli")
+        code, out, err = self._run()
+        self.assertEqual(code, EXIT_OK, out + err)
+        self.assertEqual(self.events, ["runner plain"])
+        self.assertNotIn("credential:", err)
+        self.assertEqual([r["kind"] for r in self._rows()], ["run", "trial"])
+
+    def test_one_claude_arm_is_enough_to_check_the_credential(self):
+        self._register()
+        self._arm("bare")
+        self._arm("plain", "other-cli")
+        code, out, err = self._run("--limit", "0")
+        self.assertEqual(code, EXIT_OK, out + err)
+        self.assertEqual(self.events, ["read credential", "open store"])
+
+    def _recording_factories(self) -> tuple[list, dict]:
+        """Factory fields for a spec: what they are handed, with the store's identity.
+
+        The probe reports a failed observation, so a run that gets that far stops there.
+        """
+        handed: list = []
+
+        def _runner(scenario, *, max_budget_usd, credential_store):
+            handed.append(("runner", scenario.name, credential_store))
+
+            class _Runner:
+                def execute(self, prompt, workspace, scenario, max_turns=None):
+                    return AdapterRunRecord(status=ExitStatus.OK, model_id="m", num_turns=1)
+
+            return _Runner()
+
+        def _probe(*, credential_store=None):
+            def _observe(scenario):
+                handed.append(("probe", scenario.name, credential_store))
+                return ArmingGateTests._obs(spawn_ok=False)
+
+            return types.SimpleNamespace(observe=_observe)
+
+        return handed, {"make_runner": _runner, "make_arming_probe": _probe}
+
+    def _mixed_matrix(self, extra: str = "") -> list:
+        """A Claude arm and an arm that needs no Claude login, both on recording factories."""
+        from unittest import mock
+
+        from fathom.adapters.registry import ADAPTERS
+
+        handed, factories = self._recording_factories()
+        self._register(**factories)
+        claude = dataclasses.replace(ADAPTERS["claude-cli"], **factories)
+        patch = mock.patch.dict(ADAPTERS, {"claude-cli": claude})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self._arm("bare", "claude-cli", extra)
+        self._arm("plain", "other-cli", extra)
+        return handed
+
+    def test_only_the_claude_arms_runner_is_handed_the_carried_credential(self):
+        handed = self._mixed_matrix()
+        code, out, err = self._run()
+        self.assertEqual(code, EXIT_OK, out + err)
+        (store,) = self.stores
+        self.assertEqual(handed, [("runner", "bare", store), ("runner", "plain", None)])
+
+    def test_only_the_claude_arms_probe_is_handed_the_carried_credential(self):
+        from fathom.cli import EXIT_UNARMED
+
+        handed = self._mixed_matrix('[env]\nMARK = "1"\n')
+        code, out, err = self._run()
+        self.assertEqual(code, EXIT_UNARMED, out + err)
+        (store,) = self.stores
+        self.assertEqual(handed, [("probe", "bare", store), ("probe", "plain", None)])
+
+    # -- the other adapters' pre-flights ------------------------------------
+
+    def test_a_preflight_sees_its_own_arms_and_its_problems_stop_the_run(self):
+        seen: list[list[str]] = []
+
+        def _preflight(arms):
+            seen.append([sc.name for sc in arms])
+            return ["scenario 'plain' names provider 'p', which is not declared"]
+
+        self._register(preflight=_preflight)
+        self._arm("bare")
+        self._arm("plain", "other-cli")
+        self._arm("plain2", "other-cli")
+        code, out, err = self._run("--skip-credential-check")
+        self.assertEqual(code, 1, out + err)
+        self.assertEqual(seen, [["plain", "plain2"]])
+        self.assertIn("error: scenario 'plain' names provider 'p', which is not declared", err)
+        for word in self.PLAN_WORDS:
+            self.assertNotIn(word, out)
+        self.assertEqual((self.events, self._rows()), ([], []))
+
+    def test_a_dry_run_makes_no_preflight(self):
+        def _preflight(arms):
+            raise AssertionError("a dry run ran a pre-flight")
+
+        self._register(preflight=_preflight)
+        self._arm("plain", "other-cli")
+        code, out, err = self._run("--dry-run")
+        self.assertEqual(code, EXIT_OK, out + err)
+
+    def test_a_preflight_without_problems_lets_the_run_go_on(self):
+        self._register(preflight=lambda arms: [])
+        self._arm("plain", "other-cli")
+        code, out, err = self._run()
+        self.assertEqual(code, EXIT_OK, out + err)
+        self.assertEqual(self.events, ["runner plain"])
+
+    # -- arming probes ------------------------------------------------------
+
+    def test_an_arm_whose_adapter_has_no_probe_is_unknown_and_spawns_nothing(self):
+        from fathom.cli import EXIT_UNARMED
+
+        self._register()
+        self._arm("treated", "other-cli", '[context]\ninject = "note.md"\n')
+        for command, call in (("run", self._run), ("verify-arming", self._verify_arming)):
+            with self.subTest(command=command):
+                code, out, err = call()
+                self.assertEqual(code, EXIT_UNARMED, out + err)
+                self.assertIn("arming is UNKNOWN", out)
+                self.assertIn("adapter 'other-cli' has no arming probe", out)
+                self.assertEqual((self.events, self.spawns, self._rows()), ([], [], []))
+
+    def test_an_arm_no_probe_can_check_stops_the_command_before_any_other_is_probed(self):
+        from fathom.cli import EXIT_UNARMED
+
+        env = '[env]\nMARK = "1"\n'
+        handed = self._mixed_matrix(env)
+        self._register("mute-cli")
+        self._arm("quiet", "mute-cli", env)
+        self._arm("quieter", "mute-cli", env)
+        self._arm("untreated", "mute-cli")
+        for command, call in (("run", self._run), ("verify-arming", self._verify_arming)):
+            with self.subTest(command=command):
+                code, out, err = call()
+                self.assertEqual(code, EXIT_UNARMED, out + err)
+                self.assertEqual(handed, [], "a probe ran ahead of a certain refusal")
+                self.assertNotIn("on real spawns", out)
+                self.assertNotIn("spawning one cheap probe", out)
+                report = out[out.index("  quiet:\n") :]
+                self.assertIn("  quieter:\n", report)
+                self.assertEqual(report.count("adapter 'mute-cli' has no arming probe"), 2)
+                self.assertIn("not probed, the check had already failed: bare, plain\n", report)
+                self.assertEqual((self.spawns, self._rows()), ([], []))
+
+    def test_each_arm_goes_to_its_own_adapters_probe(self):
+        from unittest import mock
+
+        from fathom.adapters.registry import ADAPTERS
+
+        made: list[str] = []
+        observed: list[tuple[str, str]] = []
+
+        def _probe_factory(adapter):
+            def _make(*, credential_store=None):
+                made.append(adapter)
+
+                def _observe(scenario):
+                    observed.append((adapter, scenario.name))
+                    return ArmingGateTests._obs(spawn_env={"MARK": "1"})
+
+                return types.SimpleNamespace(observe=_observe)
+
+            return _make
+
+        self._register(make_arming_probe=_probe_factory("other-cli"))
+        claude = dataclasses.replace(
+            ADAPTERS["claude-cli"], make_arming_probe=_probe_factory("claude-cli")
+        )
+        env = '[env]\nMARK = "1"\n'
+        self._arm("a", "claude-cli", env)
+        self._arm("b", "other-cli", env)
+        self._arm("c", "claude-cli", env)
+        self._arm("plain", "other-cli")
+        with mock.patch.dict(ADAPTERS, {"claude-cli": claude}):
+            code, out, err = self._verify_arming()
+        self.assertEqual(code, EXIT_OK, out + err)
+        self.assertEqual(observed, [("claude-cli", "a"), ("other-cli", "b"), ("claude-cli", "c")])
+        self.assertEqual(made, ["claude-cli", "other-cli"], "one probe per adapter, on demand")
+
+
+class RunLoopInjectionTests(_Base):
+    """A caller of `run_matrix` that brings its own runner needs no registered adapter."""
+
+    def test_an_injected_runner_factory_bypasses_the_registry(self):
+        built: list[str] = []
+
+        def _factory(sc):
+            built.append(sc.name)
+            return StubRunner()
+
+        code, text = _run_matrix(
+            self.bank,
+            [_make_scenario("bare", adapter="in-house")],
+            repeats=1,
+            ledger_dir=self.ledger_dir,
+            runner_factory=_factory,
+        )
+        self.assertEqual(code, EXIT_OK)
+        self.assertEqual(built, ["bare"] * 2)
+        self.assertIn("ceiling: $10.00", text)
 
 
 if __name__ == "__main__":

@@ -61,7 +61,7 @@ A working example of everything described here is in
 Install the engine once, as a command-line tool:
 
 ```sh
-uv tool install git+https://github.com/grimaldost/fathom@v0.14.0
+uv tool install git+https://github.com/grimaldost/fathom@v0.15.0
 ```
 
 or work from a clone: `uv run --project <clone> fathom …` runs the clone's engine from any
@@ -566,7 +566,7 @@ In order, from the data root (or with `--home`):
 fathom validate <bank> [--strict]                       # free: can the bank discriminate?
 fathom run <bank> --dry-run [--repeats K] [--scenarios-dir DIR]
                                                         # free: arms, trial count, USD ceiling
-fathom smoke                                            # a few cents: spawn isolation on real spawns
+fathom smoke                                            # a few cents, $3.90 at most: spawn isolation
 fathom verify-arming [--scenarios-dir DIR]              # optional, a little: are the treatments armed?
 fathom run <bank> --repeats K [--scenarios-dir DIR]     # paid; resumable
 fathom report <bank> [--dataset-version V] [--per-trial] # free: report/scorecard-<bank>.md
@@ -575,15 +575,18 @@ fathom reconcile                                        # free: do the derived r
 ```
 
 Building and checking a bank costs nothing: `validate`, `run --dry-run`, `report`, `index`
-and `reconcile` never start a model. `fathom smoke` is the first step that spends, a few
-cents. It tests the spawn environment on this machine (the login, isolation, the lock), not
-the bank, so it belongs just before paid runs rather than in the authoring loop.
+and `reconcile` never start a model. `fathom smoke` is the first step that spends: a few cents
+as a rule (0.03 USD measured on 2026-12-23), $3.90 at most if every spawn hits its cap and is
+retried (`--max-run-usd USD`, optional, refuses a lower ceiling). It tests the spawn environment on this
+machine (the login, isolation, the lock), not the bank, and the plan's ceiling does not count it,
+so it belongs just before paid runs rather than in the authoring loop.
 
 - **Plan first, and read the arm names.** `--dry-run` prints the data root, the arm names
   (each with a config_hash prefix to distinguish forks: arms that differ show different
   prefixes; arms that pool show the same one), the number of trials still to buy (and how
-  many are already done), and a ceiling of `trials × the per-spawn cap`. It spawns nothing and takes no lock. The ceiling is
-  a worst case, not an estimate. When the bank's ledger already holds completed trials, an
+  many are already done), and a ceiling of `trials × the per-spawn cap`. Trials of an adapter that
+  enforces no cap (`opencode-cli`) are left out of the ceiling, and the plan says how many. It
+  spawns nothing and takes no lock. The ceiling is a worst case, not an estimate. When the bank's ledger already holds completed trials, an
   `expected:` line follows the `planned:` line with the estimate: the median cost per
   trial for each planned strategy (per strategy and model once a model has 5 trials), its
   trial count, and the planned trials priced at that median. Trials with no run rows, with

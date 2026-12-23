@@ -164,6 +164,12 @@ An active desktop seat can leave its credential file's access token expired for 
 makes that call, prints its cost and re-reads the expiry. Held: it waits on the consent rule for
 paid spawns (FATH-B92) (from the 2026-11-17 feedback triage).
 
+**FATH-B96 — Smoke's worst case is over a hundred times what it was measured to spend.** *(S)*
+A run of six spawns spent 0.03 USD (2026-12-23) against a worst case of $3.90, the per-spawn
+caps summed with their retries. In the acceptance run of that day the worst-case figure alone,
+stated without the usual cost, stopped a fresh agent: it asked before measuring. Change: weigh
+lower per-spawn caps in `fathom.smoke`, with room for a slow or retried spawn.
+
 ## Reporting
 
 **FATH-B09 — Truncated trials drop out of the per-criterion table.** *(S)*
@@ -244,10 +250,15 @@ renaming `--no-engine-boundary`, is moot: FATH-B36 retired the check group, and 
 accepted and ignored.
 
 **FATH-B26 — A second runner adapter would make the vendor-neutrality claim true.** *(L)*
-The `Runner` protocol is in place, but `claude-cli` is the only adapter, so the claim that the
-framework is not coupled to the subscription CLI (ADR-0001) is a design intent that nothing
-exercises. State it as "designed for, not yet exercised" now (S), and build a second adapter for
-another agent CLI when a question needs a non-Claude arm.
+**Built for opencode (0.15.0), against model servers on this machine only.**
+The `Runner` protocol was in place with `claude-cli` as its only adapter, so the claim that the
+framework is not coupled to the subscription CLI (ADR-0001) was a design intent that nothing
+exercised. Now an arm may name `opencode-cli` (ADR-0010), and `docs/adapters/opencode.md` lists what
+such an arm does not do. Left open, in the order they are needed for a real provider: a step and cost
+cap in fathom's own process, since opencode takes none; a smoke gate for opencode, and a provider key
+kept out of gate commands, which see the host's variables today; then the choice of a provider, which
+lifts the rule. Apart from those: `[plugins]` arms, and subagents, which wait for a way to
+restrict a child session and to read what it consumed.
 
 **FATH-B81 — ADR-0008 has stayed Proposed with nothing built on it.** *(S)*
 ADR-0008 adds oracle quality as a third calibration factor crossed against model tier, and states
@@ -275,14 +286,6 @@ process, not change, and now sits in the published changelog. Held by policy D8 
 (from the 2026-10-26 feedback triage). Change: one backlog row, "live checks owed before the next cut", that
 Releasing step 1 of CONTRIBUTING reads, in place of such sentences; the row displaces the
 changelog text.
-
-**FATH-B95 — Three surfaces still say smoke spends "a few cents".** *(S)*
-Smoke's worst case is $3.90 with retries since 0.14.0 (FATH-B88), and `CONTRIBUTING.md` and both
-READMEs state it, but `commands/smoke.md`, the MCP server (`mcp/fathom_server.py`, `mcp/README.md`)
-and the skill (`skills/fathom-eval/SKILL.md`, the authoring guide's command list) still say "a few
-cents". They were left in 0.14.0 because a change under `commands/`, `mcp/` or `skills/` needs the
-paid fresh-agent acceptance run before its release. Change: state smoke's worst case and
-`--max-run-usd` on those surfaces, in a release that runs that acceptance.
 
 ## Retire or fold
 
@@ -459,3 +462,4 @@ is the whole record.
 | FATH-B73 | Moot: FATH-B36 retired the strategy whose engine checks it described. | 0.13.0 |
 | FATH-B74 | Moot: FATH-B36 retired the strategy whose engine checkout it described. | 0.13.0 |
 | FATH-B88 | `fathom smoke` prints its worst case with retries and its spend and refuses a lower `--max-run-usd`; the acceptance harness prices one smoke run in its worst case, refuses a lower `--max-run-usd`, sums what the subjects spent and records `smoke_cost_usd` in `verdict.json`. | 0.14.0 |
+| FATH-B95 | The command, the MCP server, the skill and the authoring guide state smoke's usual cost (a few cents) and the most it can spend ($3.90), where they said "a few cents" alone; `--max-run-usd` is given as optional, and the MCP tool as taking no ceiling. | 0.15.0 |

@@ -36,9 +36,17 @@ compares content, and a mount is matched by its manifest name, its declared path
 or the path of its copy (the i-th ``--plugin-dir``). A plugin that needs a name
 the copy leaves out fails here, as it would fail in every trial.
 
+An observation says where it comes from. ``source="init"`` is a ``claude`` spawn, whose init
+event lists what the session loaded; the table above describes it. ``source="config"`` is a
+call of opencode, which announces nothing, so it is held to the configuration it was given: the
+context file that configuration names takes the place of the argv's; ``env`` is checked the same
+way, and no template there may read a name the call's environment does not hold; ``plugins`` and
+``settings`` cannot be proven, so they fail.
+
 Pure functions over an :class:`ArmingObservation`; the probe that produces the
-observation lives in :mod:`fathom.armingprobe` so this module stays stdlib-only
-and unit-testable without a spawn.
+observation lives in :mod:`fathom.armingprobe` (for opencode, in
+:mod:`fathom.adapters.opencode_arming`) so this module stays stdlib-only and
+unit-testable without a spawn.
 """
 
 from __future__ import annotations
@@ -66,6 +74,10 @@ SELF_FIRING_HOOK_EVENTS = ("SessionStart", "UserPromptSubmit")
 # MCP server statuses that mean the server is usable.  Anything else — `failed`,
 # `needs-auth`, a `pending` that never resolved — means the arm's tools are not there.
 HEALTHY_MCP_STATUSES = ("connected", "ready", "ok")
+
+# The axes an observation of ``source="config"`` can prove. A list of what can be proven, not of
+# what cannot, so that an axis added later fails there until someone says how it is shown.
+_CONFIG_PROVABLE_AXES = ("env", "context")
 
 _TEMPLATE_RE = re.compile(r"\$\{[^}]*\}")
 
@@ -111,9 +123,18 @@ class ArmingObservation:
     config_dir_files: tuple[str, ...]
     settings_sha: str | None
     detail: str = ""
-    # sha256 of the file the argv's --append-system-prompt-file named, read while
-    # the spawn ran: the probe's copy is removed when the spawn ends.
+    # sha256 of the file the argv's --append-system-prompt-file named, or of context_path
+    # when source is "config", read while the spawn ran: the probe's copy is removed when
+    # the spawn ends.
     context_sha: str | None = None
+    # What the arming is proven by: "init", the init event of the spawn's stream, or
+    # "config", the configuration the call was given, for a CLI that announces nothing.
+    source: str = "init"
+    # The context file the call's configuration names; only with source "config".
+    context_path: str | None = None
+    # With source "config", the names the call's environment held before [env] was applied,
+    # which are all a template can read; None: the names of spawn_env.
+    env_names_before: tuple[str, ...] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -249,7 +270,7 @@ def _left_out_note(mounts: Sequence[str]) -> str:
     ``__pycache__`` is not named: no plugin needs it, and naming it would send a
     reader after the wrong cause.
     """
-    from fathom.adapters.claude_cli import _STAGE_SKIP
+    from fathom.adapters.staging import _STAGE_SKIP
 
     notes = []
     for mount in mounts:
@@ -453,6 +474,15 @@ def _check_settings(sc: ResolvedScenario, obs: ArmingObservation) -> list[Arming
     return checks
 
 
+def _names_not_in_call(sc: ResolvedScenario, obs: ArmingObservation) -> list[str]:
+    """The names the ``[env]`` templates read that the call's environment did not hold."""
+    from fathom.adapters.isolation import _ENV_VAR_RE
+
+    held = obs.spawn_env if obs.env_names_before is None else obs.env_names_before
+    read = (name for _, template in sc.env.vars for name in _ENV_VAR_RE.findall(template))
+    return [name for name in dict.fromkeys(read) if name != "workspace" and name not in held]
+
+
 def _check_env(sc: ResolvedScenario, obs: ArmingObservation) -> list[ArmingCheck]:
     missing: list[str] = []
     empty: list[str] = []
@@ -474,6 +504,12 @@ def _check_env(sc: ResolvedScenario, obs: ArmingObservation) -> list[ArmingCheck
         problems.append(f"EMPTY={empty}")
     if unsubstituted:
         problems.append(f"UNSUBSTITUTED={unsubstituted}")
+    # A name the call is not given substitutes as empty, and what is left can look like a value.
+    # An opencode arm is given a short list of the host's variables, so this befalls set ones.
+    if obs.source == "config" and (not_held := _names_not_in_call(sc, obs)):
+        problems.append(
+            f"NOT_IN_CALL={not_held} (an opencode arm sees only the listed host variables)"
+        )
     ok = not problems
     return [
         ArmingCheck(
@@ -488,26 +524,33 @@ def _check_env(sc: ResolvedScenario, obs: ArmingObservation) -> list[ArmingCheck
 
 
 def _check_context(sc: ResolvedScenario, obs: ArmingObservation) -> list[ArmingCheck]:
-    # The spawn reads a copy of the declared body (a trial's does too), so the path in
-    # the argv is the copy's and says nothing; the content is what reaches the model.
+    # The spawn reads a copy of the declared body (a trial's does too), so the path the
+    # spawn was given is the copy's and says nothing; the content is what reaches the model.
+    if obs.source == "config":
+        named = obs.context_path
+        label, where = "configured_file", "configuration"
+        absent = "no instructions file in the configuration the call was given"
+    else:
+        named = _argv_value(obs.argv, "--append-system-prompt-file")
+        label, where = "argv_file", "argv"
+        absent = "--append-system-prompt-file absent from the real argv"
     declared = sc.context.inject or ""
-    in_argv = _argv_value(obs.argv, "--append-system-prompt-file")
     expected = file_sha256(declared)
-    same = in_argv is not None and obs.context_sha is not None and obs.context_sha == expected
+    same = named is not None and obs.context_sha is not None and obs.context_sha == expected
     try:
         size = Path(declared).stat().st_size
     except OSError:
         size = -1
     ok = same and size > 0
     detail = (
-        f"argv_file={in_argv!r} declared={declared!r} body_bytes={size} "
+        f"{label}={named!r} declared={declared!r} body_bytes={size} "
         f"observed_sha={(obs.context_sha or 'none')[:12]} "
         f"expected_sha={(expected or 'unreadable')[:12]}"
     )
-    if in_argv is None:
-        detail += " — --append-system-prompt-file absent from the real argv"
+    if named is None:
+        detail += f" — {absent}"
     elif obs.context_sha is None:
-        detail += " — the file the argv names could not be read while the spawn ran"
+        detail += f" — the file the {where} names could not be read while the spawn ran"
     elif expected is None:
         detail += " — the declared body is unreadable"
     elif not same:
@@ -517,10 +560,22 @@ def _check_context(sc: ResolvedScenario, obs: ArmingObservation) -> list[ArmingC
     return [
         ArmingCheck(
             "context",
-            "injected context body reaches the spawn argv",
+            f"injected context body reaches the spawn {where}",
             ok,
             detail,
             level="verified" if ok else "present",
+        )
+    ]
+
+
+def _not_provable(axis: str) -> list[ArmingCheck]:
+    """The failed check of an axis nothing in a configured call can show."""
+    return [
+        ArmingCheck(
+            axis,
+            f"declared {axis} observed in the spawn",
+            False,
+            "not provable on adapter opencode-cli: its calls announce nothing about it",
         )
     ]
 
@@ -559,7 +614,31 @@ def verify_arming(scenario: ResolvedScenario, observation: ArmingObservation) ->
                 "arming is UNKNOWN, which is not the same as armed",
             )
         ]
-    if not observation.init_present:
+    if observation.source == "config":
+        # Both are written for every call, so without them nothing was captured.
+        if not (
+            observation.config_dir_files and observation.spawn_env.get("OPENCODE_CONFIG_CONTENT")
+        ):
+            return [
+                ArmingCheck(
+                    "probe",
+                    "arming probe captured the call's configuration",
+                    False,
+                    "the configuration of the probe's call was not captured — nothing about "
+                    "this arm's arming could be observed",
+                )
+            ]
+    elif observation.source != "init":
+        return [
+            ArmingCheck(
+                "probe",
+                "arming probe names a known source",
+                False,
+                f"observation source {observation.source!r} is not known — arming is UNKNOWN, "
+                "which is not the same as armed",
+            )
+        ]
+    elif not observation.init_present:
         return [
             ArmingCheck(
                 "probe",
@@ -572,7 +651,10 @@ def verify_arming(scenario: ResolvedScenario, observation: ArmingObservation) ->
 
     checks: list[ArmingCheck] = []
     for axis in axes:
-        checks.extend(_AXIS_CHECKERS[axis](scenario, observation))
+        if observation.source == "config" and axis not in _CONFIG_PROVABLE_AXES:
+            checks.extend(_not_provable(axis))
+        else:
+            checks.extend(_AXIS_CHECKERS[axis](scenario, observation))
     return checks
 
 

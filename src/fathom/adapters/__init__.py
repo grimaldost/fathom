@@ -1,7 +1,9 @@
 """Model-call adapters.
 
-All model invocations go through a ``Runner`` (ADR-0001).  v1 ships exactly one
-adapter, :class:`~fathom.adapters.claude_cli.ClaudeCliRunner`.
+All model invocations go through a ``Runner`` (ADR-0001).  A scenario's ``adapter`` picks
+one from :data:`fathom.adapters.registry.ADAPTERS`: ``claude-cli``, built on
+:class:`~fathom.adapters.claude_cli.ClaudeCliRunner`, or ``opencode-cli``, built on
+:class:`~fathom.adapters.opencode_cli.OpencodeCliRunner`.
 """
 
 from __future__ import annotations
