@@ -1436,22 +1436,87 @@ class TestCleanup(OpencodeCase):
         self.assertEqual(self.left_behind(), [])
         outside.assert_unchanged(self)
 
+    def test_a_link_in_place_of_the_home_itself_is_removed_and_not_followed(self):
+        outside = Outside(self.root / "outside")
+
+        def _replace(env):
+            home = Path(env["HOME"]).parent
+            opencode_cli._remove_tree(home)
+            link_folder(home, outside.folder)
+            return done(fixture("text-only"))
+
+        record = self.run_arm(RecordingSpawn(_replace))
+        self.assertIs(record.status, ExitStatus.OK, record.result_text)
+        self.assertEqual(self.left_behind(), [])
+        outside.assert_unchanged(self)
+
+    def _run_recording_warnings(self, spawn) -> list[str]:
+        """One call, and the warnings it gave, which ``run_arm`` keeps quiet."""
+        runner = OpencodeCliRunner(allowed_tools=("read", "edit"), spawn=spawn)
+        with (
+            mock.patch.object(opencode_cli.time, "sleep"),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            record = runner.execute("do it", self.workspace, arm())
+        self.assertIs(record.status, ExitStatus.OK, record.result_text)
+        return [str(warning.message) for warning in caught]
+
+    def test_a_home_that_is_removed_brings_no_warning(self):
+        said = self._run_recording_warnings(RecordingSpawn())
+        self.assertEqual([text for text in said if "private home" in text], [])
+
+    @unittest.skipUnless(os.name == "nt", "elsewhere a name is removed without the file's mark")
+    def test_a_home_that_cannot_be_removed_stays_and_is_named_in_one_warning(self):
+        # A read-only file with a second name outside shares its mark with it. The mark is left
+        # alone, since taking it off would change the outside file, and so the home stays.
+        kept = self.root / "kept"
+        kept.write_bytes(b"outside")
+        kept.chmod(stat.S_IREAD)
+        before = (kept.stat().st_mode, kept.stat().st_file_attributes)
+        homes: list[Path] = []
+
+        def _share(env):
+            homes.append(Path(env["HOME"]).parent)
+            os.link(kept, homes[0] / "shared")
+            return done(fixture("text-only"))
+
+        said = self._run_recording_warnings(RecordingSpawn(_share))
+        after = (kept.stat().st_mode, kept.stat().st_file_attributes)
+        self.assertEqual((after, kept.read_bytes()), (before, b"outside"))
+        self.assertEqual(self.left_behind(), [homes[0].name])
+        named = [text for text in said if str(homes[0]) in text]
+        self.assertEqual(len(named), 1, said)
+        self.assertIn("could not be removed", named[0])
+        kept.chmod(stat.S_IRWXU)
+
 
 class Outside:
-    """A folder outside the private home, with a read-only file and a read-only folder."""
+    """A folder outside the private home, with a read-only file and a read-only folder, and a
+    read-only file in each folder of *also*."""
 
-    def __init__(self, folder: Path) -> None:
+    def __init__(self, folder: Path, *also: str) -> None:
         self.folder = folder
         (folder / "sub").mkdir(parents=True)
-        for path in (folder / "kept", folder / "sub" / "kept"):
+        for name in also:
+            (folder / name).mkdir(parents=True)
+        for path in (folder / name / "kept" for name in ("", "sub", *also)):
             path.write_bytes(b"outside")
             path.chmod(stat.S_IREAD)
         (folder / "sub").chmod(stat.S_IREAD | stat.S_IEXEC)
         self.before = self._state()
 
-    def _state(self) -> dict[str, tuple[int, bytes]]:
+    def _state(self) -> dict[str, tuple[int, int, bytes]]:
+        """Every name, with its mode, its attributes on Windows, and its content."""
         paths = (self.folder, *sorted(self.folder.rglob("*")))
-        return {str(p): (p.stat().st_mode, p.read_bytes() if p.is_file() else b"") for p in paths}
+        return {
+            str(p): (
+                p.stat().st_mode,
+                getattr(p.stat(), "st_file_attributes", 0),
+                p.read_bytes() if p.is_file() else b"",
+            )
+            for p in paths
+        }
 
     def assert_unchanged(self, case: unittest.TestCase) -> None:
         case.assertEqual(self._state(), self.before)
@@ -1632,6 +1697,37 @@ class TestBetweenAttempts(OpencodeCase):
                 self.assertEqual([n for n in found if n.endswith("kept")], [])
                 after = sorted(p.relative_to(outside).as_posix() for p in outside.rglob("*"))
                 self.assertEqual(after, before)
+
+    def _a_link_for_the_home_stops_the_call(self, link) -> None:
+        """The first attempt puts a link where the home was, made by *link*, and fails."""
+        outside = Outside(self.root / "outside-home", *self.READ, "context")
+
+        def _replace(env):
+            home = Path(env["OPENCODE_CONFIG_DIR"]).parent
+            opencode_cli._remove_tree(home)
+            link(home, outside.folder)
+            return done(error_stream(status=503), 1)
+
+        spawn = RecordingSpawn(_replace, done(fixture("text-only")))
+        record = self.run_arm(spawn)
+        self.assertEqual(len(spawn.calls), 1, record.result_text)
+        self.assertIs(record.status, ExitStatus.INFRASTRUCTURE, record.result_text)
+        self.assertIn("was replaced by a link", record.result_text)
+        self.assertEqual(self.left_behind(), [])
+        outside.assert_unchanged(self)
+
+    def test_a_link_in_place_of_the_home_itself_stops_the_call(self):
+        # A junction on Windows.
+        self._a_link_for_the_home_stops_the_call(link_folder)
+
+    def test_a_symbolic_link_in_place_of_the_home_itself_stops_the_call(self):
+        try:
+            (self.root / "probe").symlink_to(self.machine, target_is_directory=True)
+        except OSError:
+            self.skipTest("this account cannot make a symbolic link")
+        self._a_link_for_the_home_stops_the_call(
+            lambda home, target: home.symlink_to(target, target_is_directory=True)
+        )
 
     def test_a_database_that_is_a_link_is_not_kept(self):
         outside = self.root / "outside"
