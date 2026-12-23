@@ -11,7 +11,7 @@ outside `src/fathom/`, so the eval core stays stdlib-only (this server needs
 |---|---|---|---|
 | `plan` | `fathom run <bank> --dry-run` | none | no |
 | `report` | `fathom report <bank>` | none | no (writes the gitignored `report/`) |
-| `smoke` | `fathom smoke` (`force_fail` maps to its flag; `no_engine_boundary` is accepted and ignored) | a few cents | no |
+| `smoke` | `fathom smoke` (`force_fail` maps to its flag; `no_engine_boundary` is accepted and ignored) | $3.90 at most with retries; the tool takes no ceiling | no |
 
 `fathom run` is **not** exposed as a tool — it is long-running, paid, and
 appends to the committed longitudinal ledger. Use the `/fathom:run` slash

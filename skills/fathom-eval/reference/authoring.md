@@ -566,7 +566,7 @@ In order, from the data root (or with `--home`):
 fathom validate <bank> [--strict]                       # free: can the bank discriminate?
 fathom run <bank> --dry-run [--repeats K] [--scenarios-dir DIR]
                                                         # free: arms, trial count, USD ceiling
-fathom smoke                                            # a few cents: spawn isolation on real spawns
+fathom smoke                                            # $3.90 at most with retries: spawn isolation
 fathom verify-arming [--scenarios-dir DIR]              # optional, a little: are the treatments armed?
 fathom run <bank> --repeats K [--scenarios-dir DIR]     # paid; resumable
 fathom report <bank> [--dataset-version V] [--per-trial] # free: report/scorecard-<bank>.md
@@ -575,9 +575,10 @@ fathom reconcile                                        # free: do the derived r
 ```
 
 Building and checking a bank costs nothing: `validate`, `run --dry-run`, `report`, `index`
-and `reconcile` never start a model. `fathom smoke` is the first step that spends, a few
-cents. It tests the spawn environment on this machine (the login, isolation, the lock), not
-the bank, so it belongs just before paid runs rather than in the authoring loop.
+and `reconcile` never start a model. `fathom smoke` is the first step that spends, $3.90 at most
+with retries (`--max-run-usd USD` refuses a lower ceiling). It tests the spawn environment on this
+machine (the login, isolation, the lock), not the bank, so it belongs just before paid runs
+rather than in the authoring loop.
 
 - **Plan first, and read the arm names.** `--dry-run` prints the data root, the arm names
   (each with a config_hash prefix to distinguish forks: arms that differ show different

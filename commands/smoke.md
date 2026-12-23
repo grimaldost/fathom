@@ -1,6 +1,6 @@
 ---
 description: Run fathom's real-spawn isolation smoke gate — the go/no-go before any paid matrix
-argument-hint: "[--force-fail]"
+argument-hint: "[--max-run-usd USD] [--force-fail]"
 allowed-tools: Bash
 ---
 
@@ -14,7 +14,8 @@ paid matrix, and again when resuming one later.
    development tools into the plugin's environment, and `--frozen` uses the
    plugin's lock file as shipped instead of rewriting it. Do not pass `--home`.
 2. A clean run ends with **`SMOKE RESULT: ALL PASS (n/n checks)`** and exits 0. It
-   spends a few cents on tiny real spawns. Report the result line and, on any
+   spends $3.90 at most with retries, on tiny real spawns; `--max-run-usd USD`
+   refuses to start below that worst case. Report the result line and, on any
    failure, the failing or skipped check: a skipped check proved nothing and keeps
    the gate red. Do not proceed to a paid run until it passes.
 

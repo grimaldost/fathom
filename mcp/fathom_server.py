@@ -4,7 +4,7 @@ Exposes ONLY the fast, safe, non-ledger-mutating operations:
 
 - ``plan``   — ``fathom run <bank> --dry-run`` (trial count + USD ceiling + resume state)
 - ``report`` — ``fathom report <bank>`` (regenerate the scorecard from the committed ledger)
-- ``smoke``  — ``fathom smoke`` (real-spawn isolation gate; spends a few cents)
+- ``smoke``  — ``fathom smoke`` (real-spawn isolation gate; $3.90 at most with retries)
 
 It deliberately does NOT expose ``fathom run``: a real matrix is long-running,
 paid, and appends to the committed longitudinal ledger — none of which fits a
@@ -231,8 +231,9 @@ async def smoke(
 ) -> dict[str, Any]:
     """Run the real-spawn isolation smoke gate — the go/no-go before any paid matrix.
 
-    Spends a few cents (tiny real spawns). A clean run ends with 'SMOKE RESULT: ALL
-    PASS (n/n checks)'. Needs uv on PATH and valid Claude credentials; it runs the
+    Spends $3.90 at most with retries (tiny real spawns) and takes no ceiling; to set
+    one, run `fathom smoke --max-run-usd USD`. A clean run ends with 'SMOKE RESULT:
+    ALL PASS (n/n checks)'. Needs uv on PATH and valid Claude credentials; it runs the
     fathom engine this plugin ships. It reads no data root: when one resolves it runs
     there, and when none does it runs without one.
 
