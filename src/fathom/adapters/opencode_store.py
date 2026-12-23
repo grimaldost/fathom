@@ -16,8 +16,12 @@ three layers, though the store is fathom's own, because an arm with a shell can 
 All of it is read in one transaction, so it is of one instant.
 
 The columns are those of opencode 2.2.5. A store that does not have them, or that holds a value no
-sum could be right with, raises :class:`StoreShapeError`; the caller then has the stream. Its text
-holds names of this module and counts, never a value of the store.
+sum could be right with, raises :class:`StoreShapeError`, and so does whatever else goes wrong in
+the reading; the caller then has the stream. Its text holds names of this module, counts and the
+type of an error, never a value of the store, and no other exception is chained to it.
+
+What a reading holds as text (the ids, the versions and the models) is the store's, and an arm may
+have written it: a caller compares it with what it knows, and passes on nothing else.
 
 Stdlib only.
 """
@@ -185,7 +189,6 @@ def _read(path: Path) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
     wal = Path(f"{path}-wal")
     had_wal = wal.exists()
     schema: list[tuple[Any, ...]] = []
-    failed = ""
     try:
         uri = path.resolve().as_uri() + "?mode=ro"
         with contextlib.closing(sqlite3.connect(uri, uri=True)) as connection:
@@ -213,16 +216,12 @@ def _read(path: Path) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
             rows = _ask("sessions"), _ask("steps")
             _ask("commit")
             return rows
-    except (sqlite3.Error, OSError) as exc:
-        # Only the kind of error: SQLite's messages quote names and values of the store.
-        failed = f"{type(exc).__name__} {getattr(exc, 'sqlite_errorname', '')}".strip()
     finally:
         # Opening a store that had no -wal file makes an empty one, which a read-only connection
         # leaves behind.
         with contextlib.suppress(OSError):
             if not had_wal and wal.stat().st_size == 0:
                 wal.unlink()
-    raise StoreShapeError(f"it could not be read ({failed})")
 
 
 # ---------------------------------------------------------------------------
@@ -236,18 +235,32 @@ def read_store(db_path: Path, session_id: str | None = None) -> StoreReading:
     *session_id* is the session the stream of the last attempt names. No file but the database's
     ``-shm`` changes. Call it once no process uses the store any more.
     """
-    session_rows, step_rows = _read(Path(db_path))
+    try:
+        return _reading(*_read(Path(db_path)), session_id)
+    except StoreShapeError:
+        raise
+    except Exception as exc:
+        # Whatever it is, a damaged store is behind it. Only the kind of error is kept: messages of
+        # SQLite and of Python quote names and values of the store.
+        failed = f"{type(exc).__name__} {getattr(exc, 'sqlite_errorname', '')}".strip()
+    # Raised here and not above, so that the error is not chained to it.
+    raise StoreShapeError(f"it could not be read ({failed})")
+
+
+def _reading(
+    session_rows: Sequence[Sequence[Any]],
+    step_rows: Sequence[Sequence[Any]],
+    session_id: str | None,
+) -> StoreReading:
     if not session_rows:
         raise StoreShapeError("it holds no session")
     if odd := sum(not _is_session(row) for row in session_rows):
-        raise StoreShapeError(f"{odd} row(s) of session_v2 with a value of another type")
+        raise StoreShapeError(f"{odd} row(s) of session_v2 with a value that cannot be summed")
     anomalies: list[str] = []
     sessions = tuple(
         _session(row, f"session {n} of {len(session_rows)}", anomalies)
         for n, row in enumerate(session_rows, 1)
     )
-    if not math.isfinite(sum(s.cost for s in sessions)):
-        raise StoreShapeError("a cost that no sum can hold")
 
     ids = {s.id for s in sessions}
     # Without its session's row, a step's tokens are in no total.
@@ -275,6 +288,10 @@ def read_store(db_path: Path, session_id: str | None = None) -> StoreReading:
     )
 
 
+# The largest count a float, and so any reader of JSON, still holds exactly.
+_MOST = 2**53
+
+
 def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -289,8 +306,8 @@ def _is_session(row: Sequence[Any]) -> bool:
         and isinstance(source, str | None)
         and isinstance(version, str)
         and isinstance(cost, int | float)
-        and math.isfinite(cost)
-        and all(_is_int(count) for count in tokens)
+        and -math.inf < cost <= _MOST
+        and all(_is_int(count) and count <= _MOST for count in tokens)
     )
 
 

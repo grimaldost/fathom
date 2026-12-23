@@ -33,11 +33,12 @@ from test_adapter_opencode_cli import (
     error_stream,
     fixture,
     link_folder,
+    provider,
     step_stream,
 )
 
 from fathom import ledger, report
-from fathom.adapters import opencode_store
+from fathom.adapters import opencode_cli, opencode_store
 from fathom.adapters.base import ExitStatus
 from fathom.adapters.opencode_cli import OpencodeCliRunner
 from fathom.adapters.opencode_store import StoreShapeError, read_store
@@ -47,6 +48,8 @@ STORE_SQL = Path(__file__).resolve().parent / "fixtures" / "opencode" / "store.s
 PARENT = "ses_d6071d1ceffeYaBqcXKEbPGSdz"
 CHILD = "ses_d6071c4f0ffemMwN5jXTXQbQYN"
 STUB = ("stub", "stub-model")
+# Another model the runner's providers file declares, for what tells two apart.
+OTHER = ("stub", "other")
 TOTALS = (
     "tokens_input",
     "tokens_output",
@@ -91,7 +94,7 @@ def _fork_layout() -> list[tuple]:
     for id, source, totals, cost, copied, own in measured:
         rows.append(session(id, *totals, cost=cost, fork=source))
         rows += [message(id, seq) for seq in copied]
-        rows += [message(id, seq, model=STUB if source is None else ("stub", id)) for seq in own]
+        rows += [message(id, seq, model=STUB if source is None else OTHER) for seq in own]
     return rows
 
 
@@ -412,6 +415,7 @@ class TestShape(StoreCase):
             "tokens as bytes": session("a", b"12"),
             "a cost in words": session("a", cost=PLANTED),
             "a cost without end": session("a", cost=float("inf")),
+            "a cost without a bottom": session("a", cost=float("-inf")),
             "a version as bytes": session("a", version=b"\xff"),
             "a parent as bytes": session("a", parent=b"\xff"),
             "a fork's source as bytes": session("a", fork=b"\xff"),
@@ -429,8 +433,53 @@ class TestShape(StoreCase):
             ("UPDATE session_v2 SET version = ? || CAST(x'ff' AS TEXT)", (PLANTED,)),
         )
 
-    def test_costs_whose_sum_has_no_end(self):
-        self.assert_shape_error(session("a", cost=1e308), session("b", cost=1e308), says="cost")
+    def test_a_name_in_the_schema_that_is_not_utf_8(self):
+        # SQLite quotes it in its message, and Python cannot decode the message.
+        name = b"\xff" + PLANTED.encode()
+        self.assert_shape_error(
+            session("a", 1),
+            "CREATE TABLE credential (x)",
+            "PRAGMA writable_schema = ON",
+            "UPDATE sqlite_master SET sql = 'CREATE TABLE x(' WHERE name = 'credential'",
+            ("UPDATE sqlite_master SET name = CAST(? AS TEXT) WHERE name = 'credential'", (name,)),
+            says="UnicodeDecodeError",
+        )
+
+    def test_whatever_is_raised_inside_the_read_is_the_readers_own_refusal(self):
+        class _OfOurOwn(Exception):
+            pass
+
+        errors = (
+            UnicodeDecodeError("utf-8", PLANTED.encode(), 0, 1, PLANTED),
+            OverflowError(PLANTED),
+            MemoryError(PLANTED),
+            RecursionError(PLANTED),
+            sqlite3.OperationalError(PLANTED),
+            _OfOurOwn(PLANTED),
+        )
+        # In the function that has the connection, and in what is made of its rows.
+        for place in ("_strays", "_is_session", "_model"):
+            for error in errors:
+                name = type(error).__name__
+                raising = unittest.mock.patch.object(opencode_store, place, side_effect=error)
+                with self.subTest(place=place, error=name), raising:
+                    self.assert_shape_error(recorded=True, says=name)
+
+    def test_a_request_to_stop_passes(self):
+        self.store(recorded=True)
+        for stop in (KeyboardInterrupt, SystemExit):
+            for place in ("_strays", "_model"):
+                raising = unittest.mock.patch.object(opencode_store, place, side_effect=stop)
+                with self.subTest(stop=stop, place=place), raising, self.assertRaises(stop):
+                    read_store(self.db)
+
+    def test_a_number_past_what_any_reader_holds_exactly(self):
+        for row in (session("a", 2**53 + 1), session("a", cost=2.0**54), session("a", cost=1e308)):
+            with self.subTest(row=row[1][4:6]):
+                self.assert_shape_error(row, says="session_v2")
+        self.assertEqual(
+            read_store(self.store(session("a", 2**53))).sessions[0].tokens_input, 2**53
+        )
 
     def test_a_message_without_a_place(self):
         self.assert_shape_error(session("a", 1), message("a", PLANTED), says="session_message")
@@ -623,6 +672,8 @@ KEYS = [
 ]
 
 
+# A step that started, and nothing after it.
+STARTED = json.dumps({"type": "step_start", "sessionID": "s", "part": {}}) + "\n"
 # An answer whose last step gives neither tokens nor a cost.
 ANSWER_WITHOUT_A_NUMBER = "".join(
     json.dumps({"type": kind, "sessionID": "s", "timestamp": 1, "part": part}) + "\n"
@@ -641,6 +692,16 @@ def stream_of(id: str, stdout: str) -> str:
 
 
 class TestRunner(OpencodeCase):
+    def setUp(self) -> None:
+        super().setUp()
+        named = {
+            name: {"name": name, "cost": {"input": 3, "output": 15}}
+            for name in (STUB[1], OTHER[1], "deep/model")
+        }
+        without_models = provider()
+        del without_models["models"]
+        self.write_providers({"stub": provider(models=named), "none": without_models})
+
     def attempt(self, result, *rows, **kw):
         """A process that leaves a store with *rows* and then ends as *result*."""
 
@@ -702,12 +763,12 @@ class TestRunner(OpencodeCase):
 
     def test_every_attempt_is_summed_and_the_last_gives_the_rest(self):
         failed = done(stream_of("one", error_stream(status=503)), 1)
-        first = (session("one", 7, cost=0.25, version="2.2.4"), message("one", 5, model=("p", "a")))
+        first = (session("one", 7, cost=0.25, version="2.2.5"), message("one", 5, model=OTHER))
         second = (
             session("two", 2, 1, cost=0.5),
-            message("two", 5, model=("p", "b")),
-            message("two", 14, model=("p", "a")),
-            message("two", 23, model=("p", "b")),
+            message("two", 5),
+            message("two", 14, model=OTHER),
+            message("two", 23),
         )
         record, said = self.run_all(
             self.attempt(failed, *first),
@@ -716,9 +777,9 @@ class TestRunner(OpencodeCase):
         self.assertIs(record.status, ExitStatus.OK)
         self.assertEqual((record.tokens_in, record.cost_usd_est), (9, 0.75))
         self.assertEqual(record.usage["sessions"], 2)
-        self.assertEqual((record.num_turns, record.model_id), (3, "p/b"))
+        self.assertEqual((record.num_turns, record.model_id), (3, "stub/stub-model"))
         self.assertEqual(record.cli_version, "2.2.5")
-        self.assertEqual(sorted(record.models_seen), ["p/a", "p/b"])
+        self.assertEqual(sorted(record.models_seen), ["stub/other", "stub/stub-model"])
         self.assertEqual(len(record.models_seen), 2)
         self.assertEqual(said, [])
 
@@ -734,6 +795,8 @@ class TestRunner(OpencodeCase):
         expired = subprocess.TimeoutExpired(["oc"], 7)
         record, _ = self.run_all(self.attempt(expired, session("a", 40, cost=0.5), message("a", 5)))
         self.assertEqual((record.tokens_in, record.num_turns), (40, 1))
+        # It was not stopped in its first step: the store has what a step consumed.
+        self.assertEqual((record.cost_usd_est, record.cost_source), (0.5, "configured"))
         self.assertEqual(record.model_id, "stub/stub-model")
 
     def test_a_last_attempt_that_left_no_trace_does_not_take_an_earlier_ones_turns(self):
@@ -794,15 +857,14 @@ class TestRunner(OpencodeCase):
     def test_a_fork_made_inside_an_attempt_is_summed_and_gives_nothing_else(self):
         # An agent with a shell can fork its session, in the attempt that failed or in the last.
         failed = done(stream_of("one", error_stream(status=503)), 1)
-        fork = {"fork": "one", "version": "2.2.4"}
         first = (
             session("one", 7, 1, cost=0.25),
             message("one", 5),
-            session("f", 100, 10, cost=2.0, **fork),
+            session("f", 100, 10, cost=2.0, fork="one"),
             message("f", 5),
-            message("f", 9, model=("p", "of-a-fork")),
-            session("g", 1000, 100, cost=4.0, fork="f", version="2.2.4"),
-            message("g", 99, model=("p", "of-a-fork")),
+            message("f", 9, model=OTHER),
+            session("g", 1000, 100, cost=4.0, fork="f"),
+            message("g", 99, model=OTHER),
         )
         second = (session("two", 2, 1, cost=0.5), message("two", 5), message("two", 14))
         record, said = self.run_all(
@@ -815,7 +877,7 @@ class TestRunner(OpencodeCase):
         self.assertEqual((record.num_turns, record.model_id), (2, "stub/stub-model"))
         self.assertEqual(record.cli_version, "2.2.5")
         # What a fork consumed is in the sums, so its model was seen.
-        self.assertEqual(record.models_seen, ["stub/stub-model", "p/of-a-fork"])
+        self.assertEqual(record.models_seen, ["stub/stub-model", "stub/other"])
         self.assertEqual(said, [])
 
     def test_the_measured_forks_are_all_in_the_row(self):
@@ -838,9 +900,181 @@ class TestRunner(OpencodeCase):
                 self.assertEqual((record.num_turns, record.model_id), (1, ""))
                 self.assertEqual(record.cli_version, "")
 
+    def reported(self, *kinds) -> tuple[list, list[str], str]:
+        """The records of calls that end as *kinds*, each a tuple of attempts, their warnings, and
+        the scorecard of a bank in which each is one completed trial."""
+        keys = {"bank": "b", "task_id": "t", "dataset_version": "1", "config_hash": "c" * 64}
+        shared = {**keys, "tool_git_sha": "", "pin_level": "strong", "cli_version": ""}
+        records, warned = [], []
+        # Outside the call's temporary folder, which is checked to be empty after a call.
+        with tempfile.TemporaryDirectory(dir=self.root) as folder:
+            books = Path(folder)
+            for repeat, attempts in enumerate(kinds):
+                record, said = self.run_all(*attempts)
+                records.append(record)
+                warned += said
+                run = ledger.RunRecord(
+                    **shared,
+                    repeat=repeat,
+                    usage=record.usage,
+                    turns=record.num_turns,
+                    duration=1.0,
+                    exit_code=0,
+                    cost_usd_est=record.cost_usd_est,
+                    cost_source=record.cost_source,
+                )
+                trial = ledger.TrialRecord(
+                    **shared, repeat=repeat, status="completed", verifier_results={"ok": True}
+                )
+                ledger.append_record("b", run, ledger_dir=books)
+                ledger.append_record("b", trial, ledger_dir=books)
+            self.per_trial = report.render_per_trial("b", report.per_trial_rows("b", books))
+            card = report.render("b", ledger_dir=books, report_dir=books / "report")
+            return records, warned, card.read_text(encoding="utf-8")
+
+    def assert_part_of_the_cost(self, *attempts, usd: float, tokens: int, source: str) -> str:
+        """That the call's cost is recorded as unknown and shown as a floor, its numbers kept.
+        Gives the warning."""
+        whole = (self.attempt(done(step_stream("a", cost=1.0)), session("s", 1, 1, cost=1.0)),)
+        (record, other), said, card = self.reported(attempts, whole)
+        self.assertEqual((record.cost_usd_est, record.tokens_in), (usd, tokens))
+        self.assertEqual(record.usage["usage_source"], source)
+        self.assertEqual((record.cost_source, other.cost_source), ("none", "configured"))
+        self.assertIn("≥1.0000 |", card)
+        self.assertIn("cost recorded on 1 of 2 runs", card)
+        self.assertEqual(self.per_trial.count("* |"), 1)
+        (about,) = [w for w in said if "cost_source=none" in w]
+        return about
+
+    def test_a_store_below_the_stream_is_part_of_the_cost(self):
+        stream = done(stream_of("s", step_stream("a", tokens=4, cost=0.5)))
+        cases = {
+            "nothing at all": ((session("s"),), 0.0, 0),
+            "fewer of one kind of token": ((session("s", 5, 3, cost=0.5),), 0.5, 5),
+            "a lower cost alone": ((session("s", 5, 5, cost=0.1),), 0.1, 5),
+            # The sum is not below the stream's, but the stream has nothing of the child.
+            "the child hides it": (
+                (session("s", 1, 1, cost=0.1), session("c", 9, 9, cost=0.9, parent="s")),
+                1.0,
+                10,
+            ),
+        }
+        for name, (rows, usd, tokens) in cases.items():
+            with self.subTest(store=name):
+                about = self.assert_part_of_the_cost(
+                    self.attempt(stream, *rows), usd=usd, tokens=tokens, source="store"
+                )
+                self.assertIn("less than", about)
+
+    def test_a_stream_that_names_no_session_is_compared_with_all_of_them(self):
+        stream = step_stream("a", tokens=4, cost=0.5).replace('"sessionID": "s", ', "")
+        self.assertNotIn("sessionID", stream)
+        rows = (session("s", 1, 1, cost=0.1), session("c", 1, 1, cost=0.1, parent="s"))
+        about = self.assert_part_of_the_cost(
+            self.attempt(done(stream), *rows), usd=0.2, tokens=2, source="store"
+        )
+        self.assertIn("less than", about)
+        rows = (session("s", 3, 3, cost=0.4), session("c", 1, 1, cost=0.1, parent="s"))
+        record, said = self.run_all(self.attempt(done(stream), *rows))
+        self.assertEqual((record.cost_source, said), ("configured", []))
+
+    def test_a_store_at_the_streams_numbers_is_whole(self):
+        # Three times 0.1 is not 0.3 to a float.
+        stream = "".join(step_stream(r, reason=r, tokens=1, cost=0.1) for r in ("a", "b", "stop"))
+        rows = (session("s", 3, 3, cost=0.3), message("s", 5))
+        record, said = self.run_all(self.attempt(done(stream), *rows))
+        self.assertEqual((record.cost_source, said), ("configured", []))
+
+    def test_a_stream_that_lacks_a_cost_is_part_of_the_cost(self):
+        priced = done(stream_of("two", step_stream("a", tokens=2, cost=0.5)))
+        finished = step_stream("a", reason="tool-calls", tokens=2, cost=0.5)
+        no_cost = STARTED + json.dumps({"type": "step_finish", "part": {"reason": "stop"}}) + "\n"
+        cases = {
+            "an attempt that gave no number": (done(error_stream(status=503), 1), priced),
+            "a step that was cut off": (
+                subprocess.TimeoutExpired(["oc"], 7, output=finished + STARTED),
+            ),
+            "a step that gave no cost": (done(finished + no_cost),),
+            "a step cut off before another": (
+                done(STARTED + step_stream("a", tokens=2, cost=0.5)),
+            ),
+        }
+        for name, attempts in cases.items():
+            with self.subTest(stream=name):
+                about = self.assert_part_of_the_cost(*attempts, usd=0.5, tokens=2, source="stream")
+                self.assertIn("without a cost", about)
+        record, _ = self.run_all(priced)
+        self.assertEqual(
+            (record.cost_source, record.usage["usage_source"]), ("configured", "stream")
+        )
+
+    def test_an_attempt_with_tokens_and_no_cost_beside_a_priced_one_in_the_stream(self):
+        failed = done(step_stream("a", tokens=3, error=error_stream(status=503)), 1)
+        about = self.assert_part_of_the_cost(
+            failed, done(step_stream("b", cost=0.5, tokens=2)), usd=0.5, tokens=5, source="stream"
+        )
+        self.assertIn("without a cost", about)
+
+    def test_a_session_without_a_cost_beside_a_priced_one_is_part_of_the_cost(self):
+        rows = (session("s", 5, 5, cost=0.5), session("c", 0, 0, 0, 7, parent="s"))
+        about = self.assert_part_of_the_cost(
+            self.attempt(done(step_stream("a")), *rows), usd=0.5, tokens=5, source="store"
+        )
+        self.assertIn("tokens and no cost", about)
+        # One that consumed nothing lacks no cost.
+        rows = (session("s", 5, 5, cost=0.5), session("c", parent="s"))
+        record, said = self.run_all(self.attempt(done(step_stream("a")), *rows))
+        self.assertEqual((record.cost_source, said), ("configured", []))
+
+    def test_a_process_stopped_in_its_first_step_is_an_unknown_cost(self):
+        ends = {
+            "timed out in the step": subprocess.TimeoutExpired(["oc"], 7, output=STARTED),
+            "timed out before any output": subprocess.TimeoutExpired(["oc"], 7),
+            "killed in the step": done(STARTED, 1),
+            "killed before any output": done("", 1),
+        }
+        for name, end in ends.items():
+            with self.subTest(end=name):
+                about = self.assert_part_of_the_cost(
+                    self.attempt(end, session("s"), message("s", 5)),
+                    usd=0.0,
+                    tokens=0,
+                    source="store",
+                )
+                self.assertIn("first step", about)
+
+    def test_an_attempt_stopped_in_its_first_step_after_a_priced_one(self):
+        failed = done(stream_of("one", step_stream(cost=0.5, error=error_stream(status=503))), 1)
+        one = session("one", 5, 5, cost=0.5)
+        for name, left in {"its session": (session("s"),), "none": ()}.items():
+            with self.subTest(left=name):
+                end = subprocess.TimeoutExpired(["oc"], 7, output=STARTED if left else "")
+                about = self.assert_part_of_the_cost(
+                    self.attempt(failed, one),
+                    self.attempt(end, one, *left),
+                    usd=0.5,
+                    tokens=5,
+                    source="store",
+                )
+                self.assertIn("first step", about)
+
+    def test_totals_that_are_all_negative_are_no_known_zero(self):
+        end = done(step_stream("a", tokens=0))
+        for row in (
+            session("s", -1, -1, -1, -1, -1, cost=-1.0),
+            session("s", -4),
+            session("s", cost=-1.0),
+        ):
+            with self.subTest(row=row[1][4:]):
+                about = self.assert_part_of_the_cost(
+                    self.attempt(end, row), usd=0.0, tokens=0, source="store"
+                )
+                self.assertIn("negative", about)
+
     def test_a_consumption_nobody_read_is_an_unknown_cost(self):
         ends = {
             "an answer without a number": done(ANSWER_WITHOUT_A_NUMBER),
+            "an answer that says 0": done(step_stream("a", tokens=0)),
             "a failure without a number": done(error_stream(status=400), 1),
             "no output": done("", 1),
             "a call stopped before any output": subprocess.TimeoutExpired(["oc"], 7),
@@ -852,41 +1086,28 @@ class TestRunner(OpencodeCase):
                 self.assertEqual((record.tokens_in, record.cost_usd_est), (0, 0.0))
                 self.assertEqual(record.cost_source, "none")
                 self.assertEqual(len([w for w in said if "cost_source=none" in w]), 1, said)
-                # The same end over a store that was read, and holds nothing, is a known 0.
-                record, said = self.run_all(self.attempt(end, session("s")))
+
+    def test_a_call_that_ended_by_itself_over_an_empty_store_is_a_known_zero(self):
+        ends = {
+            "an answer without a number": done(ANSWER_WITHOUT_A_NUMBER),
+            "a failure it names": done(error_stream(status=400), 1),
+            "stopped after a step that says 0": subprocess.TimeoutExpired(
+                ["oc"], 7, output=step_stream("a", reason="tool-calls", tokens=0)
+            ),
+            "a failure in its first step": done(fixture("error-404"), 1),
+        }
+        for name, end in ends.items():
+            with self.subTest(end=name):
+                rows = [session(id) for id in ("s", "ses_d606f0632ffeZzDoI7XsvWm5er")]
+                record, said = self.run_all(self.attempt(end, *rows))
                 self.assertEqual((record.cost_source, said), ("reported", []))
 
     def test_the_reports_read_it_as_unknown_and_a_read_zero_as_zero(self):
         end = done(ANSWER_WITHOUT_A_NUMBER)
-        kinds = [end, self.attempt(end, session("s"))]
-        keys = {"bank": "b", "task_id": "t", "dataset_version": "1", "config_hash": "c" * 64}
-        shared = {**keys, "tool_git_sha": "", "pin_level": "strong", "cli_version": ""}
-        folder = self.root / "ledger"
-        for repeat, kind in enumerate(kinds):
-            record, _ = self.run_all(kind)
-            self.assertIs(record.status, ExitStatus.OK)
-            run = ledger.RunRecord(
-                **shared,
-                repeat=repeat,
-                usage=record.usage,
-                turns=record.num_turns,
-                duration=1.0,
-                exit_code=0,
-                cost_usd_est=record.cost_usd_est,
-                cost_source=record.cost_source,
-            )
-            trial = ledger.TrialRecord(
-                **shared, repeat=repeat, status="completed", verifier_results={"ok": True}
-            )
-            ledger.append_record("b", run, ledger_dir=folder)
-            ledger.append_record("b", trial, ledger_dir=folder)
-        unread, read = report.per_trial_rows("b", folder)
-        self.assertEqual((unread.usd_missing, read.usd_missing), (True, False))
-        table = report.render_per_trial("b", [unread, read])
-        self.assertEqual(table.count("| 0.0000* |"), 1)
-        self.assertEqual(table.count("| 0.0000 |"), 1)
-        card = report.render("b", ledger_dir=folder, report_dir=self.root / "report")
-        self.assertIn("cost recorded on 1 of 2 runs", card.read_text(encoding="utf-8"))
+        _, _, card = self.reported((end,), (self.attempt(end, session("s")),))
+        self.assertEqual(self.per_trial.count("| 0.0000* |"), 1)
+        self.assertEqual(self.per_trial.count("| 0.0000 |"), 1)
+        self.assertIn("cost recorded on 1 of 2 runs", card)
 
     def test_a_call_that_never_started_has_no_usage(self):
         record, said = self.run_all(FileNotFoundError("oc"))
@@ -905,22 +1126,6 @@ class TestRunner(OpencodeCase):
                 self.assertEqual((record.cost_usd_est, record.cost_source), (usd, source))
                 self.assertEqual(len([w for w in said if "no cost" in w]), warned)
 
-    def test_a_store_that_has_less_than_the_stream_is_said(self):
-        cases = {
-            "fewer tokens than the stream": ((session("s", 5, 1),), ["fewer tokens"]),
-            "neither": ((session("s", 5, 5),), []),
-        }
-        for name, (rows, expected) in cases.items():
-            with self.subTest(case=name):
-                priced = step_stream("a", tokens=4, cost=0.5)
-                record, said = self.run_all(self.attempt(done(priced), *rows))
-                self.assertEqual(record.usage["usage_source"], "store")
-                self.assertEqual(record.tokens_in, 5)
-                about = [w for w in said if "no cost" not in w]
-                self.assertEqual(len(about), len(expected), said)
-                for text, warning in zip(expected, about, strict=True):
-                    self.assertIn(text, warning)
-
     def test_a_negative_number_marks_the_run_wherever_it_was(self):
         bad = stream_of("s", step_stream("a") + step_stream("b", cost=-1))
         rows = (session("s", -5, 7, cost=-2),)
@@ -937,10 +1142,85 @@ class TestRunner(OpencodeCase):
         self.assertEqual(record.usage["anomalies"], [in_stream])
         self.assertEqual(json.loads(json.dumps(record.usage)), record.usage)
 
+    # Every field of the store that reaches the row, a warning or a report, or decides one, with
+    # what is written in its place.
+    def test_no_field_carries_a_text_of_the_store(self):
+        good = session("s", 5, 5, cost=0.5)
+        planted = {
+            "version": (session("s", 5, 5, version=PLANTED),),
+            "a version of the right form": (session("s", 5, 5, version="2.2.6"),),
+            "version of a child": (good, session("c", parent="s", version=PLANTED)),
+            "version of a fork": (good, session("f", fork="s", version=PLANTED)),
+            "model id": (good, message("s", 5, model=("stub", PLANTED))),
+            "model provider": (good, message("s", 5, model=(PLANTED, "stub-model"))),
+            "both, joined another way": (good, message("s", 5, model=("stub/deep", "model"))),
+            "model of a child": (
+                good,
+                session("c", parent="s"),
+                message("c", 5, model=("stub", PLANTED)),
+            ),
+            "model of a fork": (
+                good,
+                session("f", fork="s"),
+                message("f", 5, model=(PLANTED, "m")),
+            ),
+            "a model that is not the last": (
+                good,
+                message("s", 5, model=("stub", PLANTED)),
+                message("s", 6),
+            ),
+            "seq": (good, message("s", PLANTED)),
+            "session of a step": (good, message(PLANTED, 5)),
+            **{
+                f"{name}": (session("s", *(PLANTED if n == at else 5 for n in range(5))),)
+                for at, name in enumerate(TOTALS)
+            },
+            "cost": (session("s", 5, 5, cost=PLANTED),),
+        }
+        for name, rows in planted.items():
+            with self.subTest(field=name):
+                end = done(step_stream("a", tokens=2, cost=0.25))
+                (record,), said, card = self.reported((self.attempt(end, *rows),))
+                self.assert_fell_back(record, said)
+                self.assertEqual((record.tokens_in, record.cost_usd_est), (2, 0.25))
+                everything = repr((record, said, card, self.per_trial))
+                self.assertNotIn(PLANTED, everything)
+                self.assertNotIn("2.2.6", everything)
+
+    def test_the_ids_of_a_store_decide_and_are_not_written(self):
+        rows = (
+            session("s", 5, 5, cost=0.5),
+            session(PLANTED, -5, 5, cost=0.5, parent="s"),
+            session(f"{PLANTED}-fork", 5, 5, cost=0.5, fork=PLANTED),
+            session("c", 5, 5, cost=0.5, parent=PLANTED),
+            message(PLANTED, 5),
+            message("s", 5, kind=PLANTED, model=PLANTED),
+        )
+        (record,), said, card = self.reported((self.attempt(done(step_stream("a")), *rows),))
+        self.assertEqual((record.usage["usage_source"], record.usage["sessions"]), ("store", 4))
+        self.assertEqual(
+            record.usage["anomalies"], ["store, session 2 of 4: negative tokens_input"]
+        )
+        self.assertNotIn(PLANTED, repr((record, said, card, self.per_trial)))
+
+    def test_the_version_is_the_one_the_executable_gave(self):
+        # Two releases accepted, and a store of the other one.
+        accepted = unittest.mock.patch.object(opencode_cli, "MEASURED_VERSIONS", ("2.2.5", "2.2.6"))
+        for given, source in (("2.2.5", "stream"), ("2.2.6", "store")):
+            with self.subTest(given=given), accepted, warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                end = self.attempt(done(step_stream("a")), session("s", 5, 5, version="2.2.6"))
+                spawn = RecordingSpawn(end, version=done(f"opencode v{given}\n"))
+                record = OpencodeCliRunner(allowed_tools=["read"], spawn=spawn).execute(
+                    "x", self.workspace, arm()
+                )
+                self.assertEqual(record.usage["usage_source"], source)
+                self.assertEqual(record.cli_version, "2.2.6" if source == "store" else "")
+
     def _outside(self) -> Path:
-        """A store that is not the call's, as the owner of the machine would have one."""
+        """A store that is not the call's, and lacks nothing: only its place gives it away."""
         outside = self.root / "outside"
-        leave(outside / "opencode.db", session("s", 777, version=PLANTED))
+        leave(outside / "opencode.db", session("s", 777, 777, cost=7.0))
         return outside
 
     def test_a_database_the_home_does_not_hold_itself_is_not_opened(self):

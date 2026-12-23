@@ -70,11 +70,18 @@ versions are not part of this repository's history. Tags start at 0.8.0.
   three keys of its own: `reasoning_tokens`, `usage_source` (`store` or `stream`) and `sessions`.
   When the database cannot be read, has another shape or lacks a session that an attempt's event
   stream names, the numbers are the stream's, `usage_source` is `stream`, and a warning says why.
-  When the stream gave no number either, `cost_source` is `none`, an unknown cost, and not a 0.
+  An arm can write to that database, so its texts are not passed on: a version other than the one
+  the executable gave, or a model the providers file does not declare, is another shape too.
+- The `cost_source` of an opencode run is `none`, an unknown cost that the reports show as a floor,
+  when what was read is known to be only part of what the run consumed: nothing could be read; the
+  database holds less than an attempt's event stream; the event stream was used and an attempt or a
+  step of it has no cost; a session has tokens and no cost beside one that has a cost; or a process
+  was stopped in its first step and the database has nothing of it. The numbers read stay in the
+  row, and a warning says which it was.
 - A negative token count or cost from opencode counts as 0 and is named in the run row's
   `usage.anomalies`, a key present only then. The scorecard lists such runs with their arm, task and
-  repeat under "Usage Anomalies", and `fathom report --per-trial` names them below its table. A
-  report without one is unchanged.
+  repeat under "Usage Anomalies", with the side the run's numbers come from, and
+  `fathom report --per-trial` names them below its table. A report without one is unchanged.
 
 ## [0.14.0] - 2026-12-07
 

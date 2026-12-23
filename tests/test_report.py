@@ -1756,9 +1756,10 @@ def test_the_scorecard_and_golden_do_not_change(tmp_path):
 
 
 def _anomalous_records() -> list[dict]:
-    def _marked(ch, tid, rep, *anomalies):
+    def _marked(ch, tid, rep, *anomalies, source="store"):
         run = _pt_run(ch, tid, rep, usd=0.1, inp=1, out=1, turns=1, wall=1.0)
         run["usage"]["anomalies"] = list(anomalies)
+        run["usage"]["usage_source"] = source
         return run
 
     clean = _pt_run("aaa", "add", 0, usd=0.1, inp=1, out=1, turns=1, wall=1.0)
@@ -1768,7 +1769,7 @@ def _anomalous_records() -> list[dict]:
         clean | {"config_hash": "bbb"},
         _marked("bbb", "add", 0, "store, session 1 of 1: negative cost", "second"),
         _pt_trial("nudge", "bbb", "add", 0),
-        _marked("bbb", "sub", 2, "stream, attempt 1, step 2: negative cost"),
+        _marked("bbb", "sub", 2, "stream, attempt 1, step 2: negative cost", source="stream"),
         _pt_trial("nudge", "bbb", "sub", 2, status="errored"),
         _marked("0123456789abcdef", "sub", 3, "of a run without a trial line"),
     ]
@@ -1787,11 +1788,14 @@ def test_the_scorecard_names_every_run_with_a_usage_anomaly(tmp_path):
     section = content.split("## Usage Anomalies")[1]
     rows = [ln for ln in section.splitlines() if ln.startswith("| ") and "Scenario" not in ln]
     assert rows == [
-        "| nudge | add | 0 | store, session 1 of 1: negative cost; second |",
-        "| nudge | sub | 2 | stream, attempt 1, step 2: negative cost |",
-        "| 0123456789ab | sub | 3 | of a run without a trial line |",
+        "| nudge | add | 0 | store | store, session 1 of 1: negative cost; second |",
+        "| nudge | sub | 2 | stream | stream, attempt 1, step 2: negative cost |",
+        "| 0123456789ab | sub | 3 | store | of a run without a trial line |",
     ]
-    assert "counted as 0" in section
+    assert "| Scenario | Task | Repeat | Numbers from | Anomalies of the run |" in section
+    # The side that had the wrong number, and no claim about a run whose numbers are the other's.
+    assert "counted as 0 on the side it names" in section
+    assert "only when they come from that side" in section
 
 
 def test_the_per_trial_table_names_the_trials_with_a_usage_anomaly(tmp_path):
@@ -1799,8 +1803,10 @@ def test_the_per_trial_table_names_the_trials_with_a_usage_anomaly(tmp_path):
     table, note = render_per_trial("dv-bank", rows).split("\n\nA negative")
     assert "| nudge | add | 0 | completed | 2 |" in table
     assert "counted as 0" in note
-    assert "nudge/add repeat 0 (store, session 1 of 1: negative cost; second)" in note
-    assert "nudge/sub repeat 2 (stream, attempt 1, step 2: negative cost)" in note
+    one = "numbers from store: store, session 1 of 1: negative cost; second"
+    assert f"nudge/add repeat 0 ({one})" in note
+    other = "numbers from stream: stream, attempt 1, step 2: negative cost"
+    assert f"nudge/sub repeat 2 ({other})" in note
     assert "bare" not in note
 
 

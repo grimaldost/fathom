@@ -55,7 +55,12 @@ from typing import TYPE_CHECKING, Any
 from fathom.adapters.base import ExitStatus, RunRecord
 from fathom.adapters.claude_cli import _TRANSIENT, _USAGE_LIMIT
 from fathom.adapters.isolation import HARNESS_ENV_PREFIX, apply_env_template, withhold_hidden_dirs
-from fathom.adapters.opencode_store import StoreReading, StoreShapeError, read_store
+from fathom.adapters.opencode_store import (
+    StoreReading,
+    StoreSession,
+    StoreShapeError,
+    read_store,
+)
 from fathom.adapters.opencode_stream import OpencodeStream, parse_opencode_stream
 from fathom.adapters.process import Spawn, terminate_process_tree
 from fathom.adapters.staging import stage_arm_files
@@ -1093,8 +1098,8 @@ class OpencodeCliRunner:
         assert copy is not None  # noqa: S101 - stage_arm_files gives a path for a path
         return Path(copy), StagedContext(home=home.path, content=content)
 
-    def _version_problem(self, call: _Call) -> str | None:
-        """Why the executable is not a measured release, or ``None`` when it is.
+    def _accepted_version(self, call: _Call) -> str:
+        """The release the executable gives, or a refusal when it is not a measured one.
 
         Asked in the private home with the environment of the call, so that the answer is about
         the program the call starts; bounded, and stopped with its whole tree, as a call is.
@@ -1110,28 +1115,31 @@ class OpencodeCliRunner:
                 cwd=str(call.home.profile),
             )
         except subprocess.TimeoutExpired:
-            return f"{binary} did not give its version in {_VERSION_TIMEOUT_S:g}s; {accepted}"
+            raise OpencodeRefusal(
+                f"{binary} did not give its version in {_VERSION_TIMEOUT_S:g}s; {accepted}"
+            ) from None
         except OSError as exc:
-            return _not_started(binary, exc)
+            raise OpencodeRefusal(_not_started(binary, exc)) from exc
         said = (proc.stdout or "").strip()
         answer = _VERSION_LINE.fullmatch(said)
         if proc.returncode == 0 and answer is not None and answer[1] in MEASURED_VERSIONS:
-            return None
+            return answer[1]
         found = answer[1] if answer is not None else said or "none"
         if proc.returncode != 0:
             found = f"exit {proc.returncode}, {(proc.stderr or '').strip() or found}"
-        return f"{binary} gives the version {found[:200]}; {accepted}"
+        raise OpencodeRefusal(f"{binary} gives the version {found[:200]}; {accepted}")
 
     def _run(self, call: _Call) -> RunRecord:
-        problem = call.problem() or self._version_problem(call)
+        problem = call.problem()
         if problem is not None:
             raise OpencodeRefusal(problem)
+        version = self._accepted_version(call)
         start = self._clock()
-        streams: list[OpencodeStream] = []
+        attempts: list[_Attempt] = []
 
         def _record(status: ExitStatus, detail: str = "", **fields: Any) -> RunRecord:
             fields = {"duration_s": self._clock() - start, **fields}
-            return _build_record(status, streams, call.home, detail, **fields)
+            return _build_record(status, attempts, call, version, detail, **fields)
 
         for attempt in range(1, self.max_attempts + 1):
             # Every time, not only the first: what ran before may have left a file behind.
@@ -1148,7 +1156,8 @@ class OpencodeCliRunner:
                     cwd=str(call.workspace),
                 )
             except subprocess.TimeoutExpired as exc:
-                streams.append(parse_opencode_stream(_text(exc.stdout)))
+                stream = parse_opencode_stream(_text(exc.stdout))
+                attempts.append(_Attempt(stream, stopped=True))
                 return _record(
                     ExitStatus.TIMEOUT,
                     f"[TIMEOUT after {call.timeout}s]",
@@ -1159,7 +1168,10 @@ class OpencodeCliRunner:
             stdout, stderr = proc.stdout or "", proc.stderr or ""
             _tee_stream(stdout, attempt, spawn_started_at)
             parsed = parse_opencode_stream(stdout)
-            streams.append(parsed)
+            # opencode names its own failures in an error event; an exit without one is a process
+            # that something stopped.
+            silent = proc.returncode != 0 and parsed.error_message is None
+            attempts.append(_Attempt(parsed, stopped=silent))
             if proc.returncode == 0 and not parsed.is_error:
                 return _record(ExitStatus.OK)
             detail = parsed.error_message or stderr[:500]
@@ -1171,22 +1183,66 @@ class OpencodeCliRunner:
         return _record(ExitStatus.ERROR)
 
 
-def _read_consumed(home: PrivateHome, streams: Sequence[OpencodeStream]) -> StoreReading | None:
-    """The reading of the home's store, or ``None``, with a warning, when it cannot stand for what
+@dataclasses.dataclass(frozen=True)
+class _Attempt:
+    """One process that was started, by what it left: its stream, and whether it was stopped (by
+    its time limit, or without a word) rather than ended by itself."""
+
+    stream: OpencodeStream
+    stopped: bool
+
+
+# Each key of a run row's token usage, with its total in the store and its count in the stream.
+_COUNTS = {
+    "input_tokens": ("tokens_input", "input"),
+    "output_tokens": ("tokens_output", "output"),
+    "cache_read_input_tokens": ("tokens_cache_read", "cache_read"),
+    "cache_creation_input_tokens": ("tokens_cache_write", "cache_write"),
+    "reasoning_tokens": ("tokens_reasoning", "reasoning"),
+}
+
+
+def _stored(sessions: Iterable[StoreSession]) -> tuple[dict[str, int], float]:
+    """The tokens and the cost of *sessions*."""
+    sessions = list(sessions)
+    tokens = {k: sum(getattr(s, total) for s in sessions) for k, (total, _) in _COUNTS.items()}
+    return tokens, sum((s.cost for s in sessions), 0.0)
+
+
+def _streamed(streams: Iterable[OpencodeStream]) -> tuple[dict[str, int], float]:
+    """The tokens and the cost of *streams*."""
+    streams = list(streams)
+    tokens = {
+        k: sum(getattr(s.tokens, count) for s in streams) for k, (_, count) in _COUNTS.items()
+    }
+    return tokens, sum((s.cost_usd or 0.0 for s in streams), 0.0)
+
+
+def _read_consumed(call: _Call, version: str, attempts: Sequence[_Attempt]) -> StoreReading | None:
+    """The reading of the call's store, or ``None``, with a warning, when it cannot stand for what
     every attempt consumed.
 
     It cannot when it has another shape, and when it lacks a session that an attempt's stream
-    names: what that attempt consumed would then be missing from the sums.
+    names: what that attempt consumed would then be missing from the sums. An arm can write to it,
+    so its texts are held to what is known here: the version is the one the executable gave, and a
+    model one that the providers file declares. The ids of sessions are compared and not passed on.
     """
-    named = [s.native_session_id for s in streams]
+    named = [a.stream.native_session_id for a in attempts]
+    declared = {
+        (name, model) for name, entry in call.providers.items() for model in entry.get("models", ())
+    }
     try:
-        problem = home.database_problem()
+        problem = call.home.database_problem()
         if problem is not None:
             raise StoreShapeError(problem)
-        reading = read_store(home.database, named[-1])
+        reading = read_store(call.home.database, named[-1])
         held = {s.id for s in reading.sessions}
         if gone := {id for id in named if id is not None} - held:
             raise StoreShapeError(f"it lacks {len(gone)} of the sessions the streams name")
+        if odd := sum(s.version != version for s in reading.sessions):
+            raise StoreShapeError(f"{odd} of its sessions are not of opencode {version}")
+        if odd := sum(model not in declared for model in reading.assistant_models):
+            raise StoreShapeError(f"{odd} of its steps name a model the providers file does not")
     except StoreShapeError as exc:
         warnings.warn(
             f"opencode's database could not be used: {exc}. The run's tokens and cost are those of "
@@ -1203,48 +1259,66 @@ def _read_consumed(home: PrivateHome, streams: Sequence[OpencodeStream]) -> Stor
     return reading
 
 
+def _unread_part(reading: StoreReading | None, attempts: Sequence[_Attempt]) -> str | None:
+    """Why the cost of a call is not all of what it consumed, or ``None`` when nothing says so."""
+    streams = [a.stream for a in attempts]
+    if reading is None:
+        tokens, cost = _streamed(streams)
+        if any(s.cost_usd is None or s.unpriced_steps for s in streams):
+            return "its event stream has an attempt or a step without a cost"
+        if cost and any(any(t.values()) and not c for t, c in (_streamed([s]) for s in streams)):
+            return "its event stream has an attempt with tokens and without a cost"
+        if not cost and not any(tokens.values()):
+            return "its database could not be read, and its event stream gave no tokens either"
+        return None
+    sessions = reading.sessions
+    tokens, cost = _stored(sessions)
+    named = {s.native_session_id for s in streams}
+    # Session by session: a child's or a fork's tokens are in no stream, and would hide a gap.
+    for id in named:
+        seen, seen_cost = _streamed(s for s in streams if s.native_session_id == id)
+        kept, kept_cost = _stored(s for s in sessions if id is None or s.id == id)
+        less = seen_cost > kept_cost and not math.isclose(seen_cost, kept_cost, rel_tol=1e-9)
+        if less or any(kept[name] < count for name, count in seen.items()):
+            return "its database holds less than its event stream gave"
+    if cost and any(any(t.values()) and not c for t, c in (_stored([s]) for s in sessions)):
+        return "its database has a session with tokens and no cost beside one with a cost"
+    for attempt in attempts:
+        if attempt.stopped and attempt.stream.cost_usd is None:
+            id = attempt.stream.native_session_id
+            left = [s for s in sessions if (s.id not in named if id is None else s.id == id)]
+            left_tokens, left_cost = _stored(left)
+            if not left_cost and not any(left_tokens.values()):
+                return "a process was stopped in its first step, of which its database has nothing"
+    if reading.anomalies and not cost and not any(tokens.values()):
+        return "every number its database gives is 0 or negative"
+    return None
+
+
 def _build_record(
     status: ExitStatus,
-    streams: Sequence[OpencodeStream],
-    home: PrivateHome,
+    attempts: Sequence[_Attempt],
+    call: _Call,
+    version: str,
     detail: str,
     *,
     duration_s: float,
 ) -> RunRecord:
     """The record of a call: tokens and cost of every attempt, turns, model and text of the last.
 
-    The numbers are the store's when it can be read, and else the streams'.
+    The numbers are the store's when it can be read, and else the streams'. A cost that is known to
+    be only a part keeps its number, and ``cost_source`` says that the whole is unknown.
     """
-    streamed = {
-        "input_tokens": sum(s.tokens.input for s in streams),
-        "output_tokens": sum(s.tokens.output for s in streams),
-        "cache_read_input_tokens": sum(s.tokens.cache_read for s in streams),
-        "cache_creation_input_tokens": sum(s.tokens.cache_write for s in streams),
-        "reasoning_tokens": sum(s.tokens.reasoning for s in streams),
-    }
+    streams = [a.stream for a in attempts]
     last = streams[-1] if streams else None
     # Without an attempt no process ran a model, and there is nothing to read.
-    reading = _read_consumed(home, streams) if streams else None
-    tokens, usage = streamed, {}
+    reading = _read_consumed(call, version, attempts) if attempts else None
+    usage: dict[str, Any] = {}
     if reading is not None:
-        sessions = reading.sessions
-        tokens = {
-            "input_tokens": sum(s.tokens_input for s in sessions),
-            "output_tokens": sum(s.tokens_output for s in sessions),
-            "cache_read_input_tokens": sum(s.tokens_cache_read for s in sessions),
-            "cache_creation_input_tokens": sum(s.tokens_cache_write for s in sessions),
-            "reasoning_tokens": sum(s.tokens_reasoning for s in sessions),
-        }
-        usage = {**tokens, "usage_source": "store", "sessions": len(sessions)}
-        cost = sum((s.cost for s in sessions), 0.0)
-        if any(tokens[name] < count for name, count in streamed.items()):
-            warnings.warn(
-                "opencode's database holds fewer tokens than its event stream gave; the "
-                "database's are recorded",
-                stacklevel=2,
-            )
+        tokens, cost = _stored(reading.sessions)
+        usage = {**tokens, "usage_source": "store", "sessions": len(reading.sessions)}
     else:
-        cost = sum((s.cost_usd or 0.0 for s in streams), 0.0)
+        tokens, cost = _streamed(streams)
         if streams:
             usage = {**tokens, "usage_source": "stream"}
     anomalies = [f"store, {a}" for a in (reading.anomalies if reading is not None else ())]
@@ -1253,7 +1327,15 @@ def _build_record(
     ]
     if anomalies:
         usage["anomalies"] = anomalies
-    if cost > 0:
+    unread = _unread_part(reading, attempts) if attempts else None
+    if unread is not None:
+        cost_source = "none"
+        warnings.warn(
+            f"no cost reported for all that a spawn consumed: {unread}; recorded as "
+            "cost_source=none",
+            stacklevel=2,
+        )
+    elif cost > 0:
         # opencode multiplied the tokens by the price the providers file declares.
         cost_source = "configured"
     elif any(tokens.values()):
@@ -1264,23 +1346,16 @@ def _build_record(
             f"model's prices in {PROVIDERS_VAR} to have one",
             stacklevel=2,
         )
-    elif streams and reading is None:
-        # Nobody read what the call consumed, so its cost is unknown and not 0.
-        cost_source = "none"
-        warnings.warn(
-            "no cost reported for a spawn whose consumption could not be read: its event stream "
-            "gave no number either; recorded as cost_source=none",
-            stacklevel=2,
-        )
     else:
         cost_source = "reported"
-    top = reading.top if reading is not None else None
-    if top is not None:
-        turns = reading.assistant_rows_top
-    else:
-        turns = last.step_count if last is not None else 0
-    top_model = reading.top_model if reading is not None else None
-    models = reading.assistant_models if reading is not None else ()
+    turns = last.step_count if last is not None else 0
+    model_id, cli_version, models = "", "", ()
+    if reading is not None:
+        models = reading.assistant_models
+        if reading.top is not None:
+            turns, cli_version = reading.assistant_rows_top, version
+        if reading.top_model is not None:
+            model_id = "/".join(reading.top_model)
     said = (last.result_text or "") if last is not None else ""
     return RunRecord(
         status=status,
@@ -1291,9 +1366,9 @@ def _build_record(
         duration_s=duration_s,
         cost_usd_est=cost,
         cost_source=cost_source,
-        model_id="/".join(top_model) if top_model is not None else "",
+        model_id=model_id,
         models_seen=list(dict.fromkeys("/".join(model) for model in models)),
-        cli_version=top.version if top is not None else "",
+        cli_version=cli_version,
         result_text="\n".join(part for part in (said, detail) if part),
         usage=usage,
     )

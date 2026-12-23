@@ -51,8 +51,9 @@ _MCP_CALLS_NOTE = (
     " cell run more than once sums the streams of every run."
 )
 _USAGE_ANOMALIES_NOTE = (
-    "A negative token count or cost was counted as 0 in these runs, so their tokens and USD, and"
-    " every sum and mean they enter, are not what the runs consumed."
+    "A negative token count or cost was counted as 0 on the side it names: `store` is opencode's"
+    " database, `stream` its event stream. It touches a run's tokens and USD only when they come"
+    " from that side."
 )
 _CONTRAST_ALPHA = 0.05
 _CONTRAST_ALL_CRITERIA = "all criteria"
@@ -550,15 +551,16 @@ def _usage_anomalies_section(raw: list[dict], ch_to_sc: dict[str, str]) -> list[
         if rec.get("kind") == "run" and (found := _usage_anomalies(rec)):
             ch = rec.get("config_hash", "")
             sc = ch_to_sc.get(ch) or rec.get("scenario") or ch[:_HASH_PREFIX_CHARS]
-            cells = (sc, rec.get("task_id", ""), rec.get("repeat", 0), "; ".join(found))
+            source = (rec.get("usage") or {}).get("usage_source", "")
+            cells = (sc, rec.get("task_id", ""), rec.get("repeat", 0), source, "; ".join(found))
             rows.append("| " + " | ".join(map(str, cells)) + " |")
     if not rows:
         return []
     return [
         "## Usage Anomalies",
         "",
-        "| Scenario | Task | Repeat | Anomalies of the run |",
-        "|---|---|---|---|",
+        "| Scenario | Task | Repeat | Numbers from | Anomalies of the run |",
+        "|---|---|---|---|---|",
         *rows,
         "",
         f"> {_USAGE_ANOMALIES_NOTE}",
@@ -1434,7 +1436,9 @@ class PerTrialRow:
     output_tokens: int
     turns: int
     wall: float  # seconds
-    anomalies: tuple[str, ...] = ()  # of its run rows (_usage_anomalies)
+    # One text for each of its run rows that has usage anomalies: the side its numbers come from,
+    # and the anomalies.
+    anomalies: tuple[str, ...] = ()
 
 
 _HASH_LABEL_CHARS = 8
@@ -1489,7 +1493,11 @@ def per_trial_rows(
                 output_tokens=sum(u.get("output_tokens", 0) for u in usage),
                 turns=sum(r.get("turns", 0) for r in trial_runs),
                 wall=sum(r.get("duration", 0.0) for r in trial_runs),
-                anomalies=tuple(a for r in trial_runs for a in _usage_anomalies(r)),
+                anomalies=tuple(
+                    f"numbers from {u.get('usage_source', '')}: {'; '.join(found)}"
+                    for r, u in zip(trial_runs, usage, strict=True)
+                    if (found := _usage_anomalies(r))
+                ),
             )
         )
     return sorted(rows, key=lambda r: (r.label, r.config_hash, r.task_id, r.repeat))
@@ -1521,7 +1529,7 @@ def render_per_trial(bank: str, rows: Sequence[PerTrialRow]) -> str:
         lines += ["", note]
     if any(r.anomalies for r in rows):
         named = ", ".join(
-            f"{r.label}/{r.task_id} repeat {r.repeat} ({'; '.join(r.anomalies)})"
+            f"{r.label}/{r.task_id} repeat {r.repeat} ({', '.join(r.anomalies)})"
             for r in rows
             if r.anomalies
         )

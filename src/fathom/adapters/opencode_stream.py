@@ -53,7 +53,8 @@ class OpencodeStream:
     ``error_*`` fields come from the first ``error`` event. ``tool_names`` is the tool of each
     completed ``tool_use`` part, in order. The timestamps are the first and last in the stream.
     ``anomalies`` says where a cost or a token count was negative, by the number of its
-    ``step_finish``; it counts 0 in the sums.
+    ``step_finish``; it counts 0 in the sums. ``unpriced_steps`` counts the steps that started or
+    finished and gave no cost, which a step cut off and a negative cost are too; 0 is a cost.
     """
 
     prose: str
@@ -71,6 +72,7 @@ class OpencodeStream:
     first_ts_ms: int | None = None
     last_ts_ms: int | None = None
     anomalies: tuple[str, ...] = ()
+    unpriced_steps: int = 0
 
 
 def parse_opencode_stream(text: str) -> OpencodeStream:
@@ -88,7 +90,8 @@ def parse_opencode_stream(text: str) -> OpencodeStream:
     timestamps: list[int] = []
     totals = {field.name: 0 for field in fields(Tokens)}
     anomalies: list[str] = []
-    step_count = finish_count = 0
+    step_count = finish_count = unpriced = 0
+    is_open = False
     # The last step boundary seen: None, "started", or the reason of the step_finish.
     boundary: object = None
 
@@ -110,14 +113,18 @@ def parse_opencode_stream(text: str) -> OpencodeStream:
         part = _as_object(event.get("part"))
         if kind == "step_start":
             step_count += 1
+            unpriced += is_open
+            is_open = True
             step_texts = []
             boundary = "started"
         elif kind == "step_finish":
             boundary = part.get("reason")
             finish_count += 1
+            is_open = False
+            cost = _finite_number(part.get("cost"))
             if _is_negative(part.get("cost")):
                 anomalies.append(f"step {finish_count}: negative cost")
-            cost = _finite_number(part.get("cost"))
+            unpriced += cost is None or cost < 0
             if cost is not None:
                 costs.append(max(cost, 0.0))
             for name, given in _given_tokens(part.get("tokens")).items():
@@ -158,6 +165,7 @@ def parse_opencode_stream(text: str) -> OpencodeStream:
         first_ts_ms=timestamps[0] if timestamps else None,
         last_ts_ms=timestamps[-1] if timestamps else None,
         anomalies=tuple(anomalies),
+        unpriced_steps=unpriced + is_open,
     )
 
 

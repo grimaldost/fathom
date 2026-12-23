@@ -166,6 +166,24 @@ class SummaryTests(unittest.TestCase):
         text = stream(start(), finish("stop", cost=0, tokens={"input": 0, "output": "-1"}))
         self.assertEqual(parse_opencode_stream(text).anomalies, ())
 
+    def test_the_steps_that_gave_no_cost_are_counted(self):
+        cases = {
+            "every step gave one": (
+                stream(start(), finish("a", cost=1), start(), finish(cost=0)),
+                0,
+            ),
+            "one without the key": (stream(start(), finish("a", cost=1), start(), finish()), 1),
+            "a cost that is no number": (stream(start(), finish(cost="1")), 1),
+            "a negative cost": (stream(start(), finish(cost=-1)), 1),
+            "cut off at the end": (stream(start(), finish("a", cost=1), start()), 1),
+            "cut off in the middle": (stream(start(), start(), finish(cost=1)), 1),
+            "both cut off": (stream(start(), start()), 2),
+            "no step": ("", 0),
+        }
+        for name, (given, expected) in cases.items():
+            with self.subTest(steps=name):
+                self.assertEqual(parse_opencode_stream(given).unpriced_steps, expected)
+
     def test_cost_sums_the_finite_numbers_of_the_step_finishes(self):
         parsed = parse_opencode_stream(
             stream(
@@ -278,6 +296,7 @@ EXPECTED = {
         prose="stub: no such path",
         is_error=True,
         step_count=1,
+        unpriced_steps=1,
         error_message="stub: no such path",
         error_type="provider.invalid-request",
         error_status=404,
@@ -288,6 +307,7 @@ EXPECTED = {
         is_error=True,
         cost_usd=0.000018,
         step_count=2,
+        unpriced_steps=1,
         tokens=Tokens(input=1, output=1),
         tool_names=("shell",),
         **session("d60705b70ffeX9lQ0vBuwSY3Lb", 1797973323282, 1797973324105),
@@ -333,6 +353,7 @@ class FixtureTests(unittest.TestCase):
                 prose=f"the parent answer\n{cut_line}",
                 is_error=True,
                 cost_usd=0.000036,
+                unpriced_steps=1,
                 tokens=Tokens(input=2, output=2),
                 last_ts_ms=1797973230250,
             ),
