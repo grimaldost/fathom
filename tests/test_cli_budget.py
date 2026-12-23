@@ -6,6 +6,7 @@ so there was no way to set the cap from a pilot's observed cost. These stub-only
 preserves the 5.0 default.
 """
 
+import dataclasses
 import json
 import sys
 import unittest
@@ -60,6 +61,96 @@ class TestBudgetCapThreading(unittest.TestCase):
             _default_runner_factory(_scenario()).default_max_budget_usd,
             "the mirrored default drifted from the adapter's real cap",
         )
+
+    def test_the_mirrored_default_is_the_registered_one(self):
+        from fathom.adapters.registry import ADAPTERS
+        from fathom.cli import _DEFAULT_SPAWN_BUDGET_USD
+
+        self.assertEqual(_DEFAULT_SPAWN_BUDGET_USD, ADAPTERS["claude-cli"].default_spawn_cap_usd)
+
+
+class TestCeilingByAdapter(unittest.TestCase):
+    """The plan counts only caps an adapter enforces, and names the adapters that have none."""
+
+    def setUp(self):
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def _register(self, **caps):
+        from unittest import mock
+
+        from fathom.adapters.registry import ADAPTERS
+
+        patch = mock.patch.dict(
+            ADAPTERS,
+            {
+                name: dataclasses.replace(
+                    ADAPTERS["claude-cli"],
+                    name=name,
+                    enforces_spawn_cap=cap is not None,
+                    default_spawn_cap_usd=cap,
+                )
+                for name, cap in caps.items()
+            },
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _plan(self, *adapters, **kw):
+        import io
+
+        from fathom.cli import run_matrix
+        from fathom.taskbank import Bank, Task
+
+        task = Task(
+            id="t",
+            instruction="x",
+            limits={},
+            verify={"entry": "verify.py"},
+            task_dir=self.root,
+        )
+        arms = [
+            dataclasses.replace(
+                _scenario(), name=f"arm{i}", adapter=adapter, config_hash=f"{i}" * 64
+            )
+            for i, adapter in enumerate(adapters)
+        ]
+        out = io.StringIO()
+        code = run_matrix(
+            Bank(name="b", dataset_version="v1", tasks=[task], holdout=[]),
+            arms,
+            1,
+            dry_run=True,
+            ledger_dir=self.root / "ledger",
+            out=out,
+            **kw,
+        )
+        self.assertEqual(code, 0)
+        return out.getvalue()
+
+    def test_an_uncapped_adapter_adds_nothing_to_the_ceiling_and_is_named_once(self):
+        self._register(uncapped=None)
+        for cap, ceiling in ((None, "$5.00"), (2.0, "$2.00")):
+            with self.subTest(max_budget_usd=cap):
+                text = self._plan("claude-cli", "uncapped", "uncapped", max_budget_usd=cap)
+                self.assertIn(f"planned:  3 trials (0 already done)  ceiling: {ceiling}\n", text)
+                (line,) = [ln for ln in text.splitlines() if "no per-spawn cap" in ln]
+                self.assertEqual(
+                    line,
+                    "uncapped arms: no per-spawn cap is enforced; "
+                    "the dollar ceiling leaves them out",
+                )
+
+    def test_a_capped_adapter_is_priced_at_its_own_default(self):
+        self._register(cheap=0.5)
+        self.assertIn("ceiling: $5.50", self._plan("claude-cli", "cheap"))
+        self.assertIn("ceiling: $4.00", self._plan("claude-cli", "cheap", max_budget_usd=2.0))
+
+    def test_a_claude_plan_says_nothing_about_caps(self):
+        self.assertNotIn("per-spawn cap", self._plan("claude-cli"))
 
 
 class TestZeroCapIsHonoured(unittest.TestCase):
