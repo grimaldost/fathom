@@ -4117,10 +4117,13 @@ class AdapterSelectionTests(unittest.TestCase):
             raise AssertionError("nothing here may spawn a CLI")
 
         events = self.events
+        self.stores: list = []
+        stores = self.stores
 
         class _Store:
             def __enter__(self):
                 events.append("open store")
+                stores.append(self)
                 return self
 
             def __exit__(self, *_exc):
@@ -4232,6 +4235,13 @@ class AdapterSelectionTests(unittest.TestCase):
             "not support; supported: context, env",
         )
 
+    def test_a_tool_rule_that_is_not_a_string_is_refused(self):
+        self._arm("bare")
+        self._arm("numbered", allowed=["Read", 1])
+        self._assert_refused(
+            "error: scenario 'numbered' has a tool rule that is not a string in [tools]: 1"
+        )
+
     def test_every_refused_arm_is_named_with_an_unknown_strategy_too(self):
         self._arm("one", "nope")
         self._arm("two", "nada")
@@ -4260,6 +4270,63 @@ class AdapterSelectionTests(unittest.TestCase):
         code, out, err = self._run("--limit", "0")
         self.assertEqual(code, EXIT_OK, out + err)
         self.assertEqual(self.events, ["read credential", "open store"])
+
+    def _recording_factories(self) -> tuple[list, dict]:
+        """Factory fields for a spec: what they are handed, with the store's identity.
+
+        The probe reports a failed observation, so a run that gets that far stops there.
+        """
+        handed: list = []
+
+        def _runner(scenario, *, max_budget_usd, credential_store):
+            handed.append(("runner", scenario.name, credential_store))
+
+            class _Runner:
+                def execute(self, prompt, workspace, scenario, max_turns=None):
+                    return AdapterRunRecord(status=ExitStatus.OK, model_id="m", num_turns=1)
+
+            return _Runner()
+
+        def _probe(*, credential_store=None):
+            def _observe(scenario):
+                handed.append(("probe", scenario.name, credential_store))
+                return ArmingGateTests._obs(spawn_ok=False)
+
+            return types.SimpleNamespace(observe=_observe)
+
+        return handed, {"make_runner": _runner, "make_arming_probe": _probe}
+
+    def _mixed_matrix(self, extra: str = "") -> list:
+        """A Claude arm and an arm that needs no Claude login, both on recording factories."""
+        from unittest import mock
+
+        from fathom.adapters.registry import ADAPTERS
+
+        handed, factories = self._recording_factories()
+        self._register(**factories)
+        claude = dataclasses.replace(ADAPTERS["claude-cli"], **factories)
+        patch = mock.patch.dict(ADAPTERS, {"claude-cli": claude})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self._arm("bare", "claude-cli", extra)
+        self._arm("plain", "other-cli", extra)
+        return handed
+
+    def test_only_the_claude_arms_runner_is_handed_the_carried_credential(self):
+        handed = self._mixed_matrix()
+        code, out, err = self._run()
+        self.assertEqual(code, EXIT_OK, out + err)
+        (store,) = self.stores
+        self.assertEqual(handed, [("runner", "bare", store), ("runner", "plain", None)])
+
+    def test_only_the_claude_arms_probe_is_handed_the_carried_credential(self):
+        from fathom.cli import EXIT_UNARMED
+
+        handed = self._mixed_matrix('[env]\nMARK = "1"\n')
+        code, out, err = self._run()
+        self.assertEqual(code, EXIT_UNARMED, out + err)
+        (store,) = self.stores
+        self.assertEqual(handed, [("probe", "bare", store), ("probe", "plain", None)])
 
     # -- the other adapters' pre-flights ------------------------------------
 
@@ -4312,6 +4379,28 @@ class AdapterSelectionTests(unittest.TestCase):
                 self.assertIn("arming is UNKNOWN", out)
                 self.assertIn("adapter 'other-cli' has no arming probe", out)
                 self.assertEqual((self.events, self.spawns, self._rows()), ([], [], []))
+
+    def test_an_arm_no_probe_can_check_stops_the_command_before_any_other_is_probed(self):
+        from fathom.cli import EXIT_UNARMED
+
+        env = '[env]\nMARK = "1"\n'
+        handed = self._mixed_matrix(env)
+        self._register("mute-cli")
+        self._arm("quiet", "mute-cli", env)
+        self._arm("quieter", "mute-cli", env)
+        self._arm("untreated", "mute-cli")
+        for command, call in (("run", self._run), ("verify-arming", self._verify_arming)):
+            with self.subTest(command=command):
+                code, out, err = call()
+                self.assertEqual(code, EXIT_UNARMED, out + err)
+                self.assertEqual(handed, [], "a probe ran ahead of a certain refusal")
+                self.assertNotIn("on real spawns", out)
+                self.assertNotIn("spawning one cheap probe", out)
+                report = out[out.index("  quiet:\n") :]
+                self.assertIn("  quieter:\n", report)
+                self.assertEqual(report.count("adapter 'mute-cli' has no arming probe"), 2)
+                self.assertIn("not probed, the check had already failed: bare, plain\n", report)
+                self.assertEqual((self.spawns, self._rows()), ([], []))
 
     def test_each_arm_goes_to_its_own_adapters_probe(self):
         from unittest import mock

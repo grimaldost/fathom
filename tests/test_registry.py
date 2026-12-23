@@ -170,6 +170,16 @@ class TestRefusal(unittest.TestCase):
             self.assertIn("supported: none", text or "")
             self.assertIsNone(registry.refusal(_arm(adapter="other-cli", tools=plain)))
 
+    def test_a_tool_rule_that_is_not_a_string_is_refused_in_either_list(self):
+        for rule in (1, True, ["Read"], {"tool": "Read"}):
+            for field in ("allowed", "disallowed"):
+                tools = ToolsConfig(source="none", **{field: ("Read", rule)})
+                with self.subTest(rule=rule, field=field):
+                    self.assertEqual(
+                        registry.refusal(_arm(tools=tools)),
+                        f"scenario 'arm' has a tool rule that is not a string in [tools]: {rule!r}",
+                    )
+
 
 class TestClaudeRunner(unittest.TestCase):
     """The registered factory builds the runner `fathom run` has always built."""
@@ -251,11 +261,13 @@ class TestDefaultRunnerFactory(unittest.TestCase):
 
         store = object()
         arm = _arm(adapter="other-cli")
-        with _registered(_spec(make_runner=_make)):
-            self.assertIs(
-                _default_runner_factory(arm, max_budget_usd=1.5, credential_store=store), runner
-            )
-        self.assertEqual(seen, [("arm", 1.5, store)])
+        for needs_seat, handed in ((True, store), (False, None)):
+            seen.clear()
+            spec = _spec(make_runner=_make, needs_claude_seat=needs_seat)
+            with self.subTest(needs_claude_seat=needs_seat), _registered(spec):
+                built = _default_runner_factory(arm, max_budget_usd=1.5, credential_store=store)
+                self.assertIs(built, runner)
+                self.assertEqual(seen, [("arm", 1.5, handed)])
 
     def test_it_builds_nothing_for_an_unknown_adapter(self):
         with self.assertRaises(ValueError) as cm:
