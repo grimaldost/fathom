@@ -99,9 +99,10 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 
 ### Fixed
 
-- `/fathom:smoke`, the MCP `smoke` tool, the skill and the authoring guide no longer say that
-  `fathom smoke` spends "a few cents": they state $3.90 at most with retries and `--max-run-usd`,
-  and the MCP tool says that it takes no ceiling (FATH-B95).
+- `/fathom:smoke`, the MCP `smoke` tool, the skill and the authoring guide state both what
+  `fathom smoke` usually spends, a few cents, and the most it can, $3.90 if every spawn hits its
+  cap and is retried; they said only "a few cents". The command, the skill and the guide give
+  `--max-run-usd` as optional, and the MCP tool says that it takes no ceiling (FATH-B95).
 
 ## [0.14.0] - 2026-12-07
 

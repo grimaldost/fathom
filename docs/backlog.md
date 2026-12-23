@@ -164,6 +164,12 @@ An active desktop seat can leave its credential file's access token expired for 
 makes that call, prints its cost and re-reads the expiry. Held: it waits on the consent rule for
 paid spawns (FATH-B92) (from the 2026-11-17 feedback triage).
 
+**FATH-B96 — Smoke's worst case is over a hundred times what it was measured to spend.** *(S)*
+A run of six spawns spent 0.03 USD (2026-12-23) against a worst case of $3.90, the per-spawn
+caps summed with their retries. In the acceptance run of that day the worst-case figure alone,
+stated without the usual cost, stopped a fresh agent: it asked before measuring. Change: weigh
+lower per-spawn caps in `fathom.smoke`, with room for a slow or retried spawn.
+
 ## Reporting
 
 **FATH-B09 — Truncated trials drop out of the per-criterion table.** *(S)*
@@ -456,4 +462,4 @@ is the whole record.
 | FATH-B73 | Moot: FATH-B36 retired the strategy whose engine checks it described. | 0.13.0 |
 | FATH-B74 | Moot: FATH-B36 retired the strategy whose engine checkout it described. | 0.13.0 |
 | FATH-B88 | `fathom smoke` prints its worst case with retries and its spend and refuses a lower `--max-run-usd`; the acceptance harness prices one smoke run in its worst case, refuses a lower `--max-run-usd`, sums what the subjects spent and records `smoke_cost_usd` in `verdict.json`. | 0.14.0 |
-| FATH-B95 | The command, the MCP server, the skill and the authoring guide state smoke's worst case and `--max-run-usd` in place of "a few cents". | Unreleased |
+| FATH-B95 | The command, the MCP server, the skill and the authoring guide state smoke's usual cost (a few cents) and the most it can spend ($3.90), where they said "a few cents" alone; `--max-run-usd` is given as optional, and the MCP tool as taking no ceiling. | Unreleased |
