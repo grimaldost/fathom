@@ -6,6 +6,13 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-23
+
+A minor release: fathom gains a second adapter, `opencode-cli`, and run rows of its arms carry new
+values, all additive, so it is a minor bump. It has one breaking note, the first entry under
+"Changed": an arm whose `adapter` is not a known one is now refused. fathom is below 1.0.0, so
+that does not raise the major version.
+
 ### Changed
 
 - **Breaking:** `fathom run`, `--dry-run` included, and `fathom verify-arming` refuse an arm whose
