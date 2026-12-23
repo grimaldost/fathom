@@ -13,7 +13,8 @@ three layers, though the store is fathom's own, because an arm with a shell can 
   names: a view or another table's page in its place is refused;
 * an authorizer denies every access that is not to a column in :data:`_COLUMNS`.
 
-All of it is read in one transaction, so it is of one instant.
+All of it is read in one transaction, so it is of one instant. A reading that meets files another
+process still holds is made again, whole and with a new connection, for a few seconds.
 
 The columns are those of opencode 2.2.5. A store that does not have them, or that holds a value no
 sum could be right with, raises :class:`StoreShapeError`, and so does whatever else goes wrong in
@@ -33,7 +34,8 @@ import dataclasses
 import json
 import math
 import sqlite3
-from collections.abc import Iterable, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple
@@ -229,20 +231,43 @@ def _read(path: Path) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
 # ---------------------------------------------------------------------------
 
 
-def read_store(db_path: Path, session_id: str | None = None) -> StoreReading:
+# SQLite's classes of error that a file still held by another process gives. Right after a process
+# was stopped, a busy Windows machine can keep its -shm file mapped a moment longer, and SQLite
+# cannot cut the file, as it must to recover the log (SQLITE_IOERR_TRUNCATE).
+_PASSING = frozenset({sqlite3.SQLITE_IOERR, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED})
+# No try begins later than this after the first one did, and how long the reader waits before each.
+_TRY_FOR_S = 3.0
+_TRY_WAIT_S = 0.1
+
+
+def read_store(
+    db_path: Path,
+    session_id: str | None = None,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> StoreReading:
     """The sessions of the store at *db_path*, or :class:`StoreShapeError`.
 
     *session_id* is the session the stream of the last attempt names. No file but the database's
-    ``-shm`` changes. Call it once no process uses the store any more.
+    ``-shm`` changes. Call it once no process uses the store any more; the files of one that was
+    just stopped are waited for.
     """
-    try:
-        return _reading(*_read(Path(db_path)), session_id)
-    except StoreShapeError:
-        raise
-    except Exception as exc:
-        # Whatever it is, a damaged store is behind it. Only the kind of error is kept: messages of
-        # SQLite and of Python quote names and values of the store.
-        failed = f"{type(exc).__name__} {getattr(exc, 'sqlite_errorname', '')}".strip()
+    last_try = clock() + _TRY_FOR_S
+    while True:
+        try:
+            return _reading(*_read(Path(db_path)), session_id)
+        except StoreShapeError:
+            raise
+        except Exception as exc:
+            # Only the kind of error is kept: messages of SQLite and of Python quote names and
+            # values of the store.
+            failed = f"{type(exc).__name__} {getattr(exc, 'sqlite_errorname', '')}".strip()
+            # The low byte of SQLite's code is its class.
+            passing = getattr(exc, "sqlite_errorcode", 0) & 0xFF in _PASSING
+        if not passing or clock() + _TRY_WAIT_S > last_try:
+            break
+        sleep(_TRY_WAIT_S)
     # Raised here and not above, so that the error is not chained to it.
     raise StoreShapeError(f"it could not be read ({failed})")
 

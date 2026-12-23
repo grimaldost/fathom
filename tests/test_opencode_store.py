@@ -12,7 +12,9 @@ import ast
 import contextlib
 import dataclasses
 import json
+import mmap
 import os
+import platform
 import sqlite3
 import subprocess
 import sys
@@ -530,6 +532,255 @@ class TestShape(StoreCase):
                 self.assert_shape_error(*rows)
 
 
+def sqlite_error(name: str) -> sqlite3.OperationalError:
+    """An error of SQLite as Python raises it, with a text of the store in its message."""
+    error = sqlite3.OperationalError(PLANTED)
+    error.sqlite_errorname, error.sqlite_errorcode = name, getattr(sqlite3, name)
+    return error
+
+
+class TestAnotherTry(StoreCase):
+    """A process that was just stopped can hold the store's files a moment longer. Time is the
+    test's own here: it passes only while the reader waits."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.now = 100.0
+        self.waits: list[float] = []
+        self.connections: list[sqlite3.Connection] = []
+        self.between = lambda: None
+        real = sqlite3.connect
+
+        def _connect(*args, **kwargs):
+            self.connections.append(real(*args, **kwargs))
+            return self.connections[-1]
+
+        patch = unittest.mock.patch.object(sqlite3, "connect", _connect)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _sleep(self, seconds: float) -> None:
+        # Nothing of the failed try is alive while the reader waits.
+        self.assertIsNone(sys.exc_info()[1])
+        waiting = sys._getframe(1)
+        self.assertEqual(waiting.f_code.co_name, "read_store")
+        for value in waiting.f_locals.values():
+            self.assertNotIsInstance(value, (BaseException, sqlite3.Connection, sqlite3.Cursor))
+        self.waits.append(seconds)
+        self.now += seconds
+        self.between()
+
+    def read(self, session_id: str | None = None):
+        return read_store(self.db, session_id, sleep=self._sleep, clock=lambda: self.now)
+
+    @contextlib.contextmanager
+    def failing(self, error: Exception, times: int | None = None, takes: float = 0.0):
+        """The first *times* readings, or all, fail with *error* after *takes* seconds."""
+        real, failed = opencode_store._strays, []
+
+        def _strays(*args):
+            if times is not None and len(failed) == times:
+                return real(*args)
+            failed.append(error)
+            self.now += takes
+            raise error
+
+        self.connections.clear()
+        self.waits.clear()
+        with unittest.mock.patch.object(opencode_store, "_strays", _strays):
+            yield
+
+    def assert_refused(self, name: str) -> None:
+        with self.assertRaises(StoreShapeError) as caught:
+            self.read()
+        said = f"it could not be read (OperationalError {name})"
+        self.assertEqual(str(caught.exception), said)
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertIsNone(caught.exception.__context__)
+
+    PASSING = (
+        "SQLITE_IOERR",
+        "SQLITE_IOERR_TRUNCATE",
+        "SQLITE_IOERR_READ",
+        "SQLITE_BUSY",
+        "SQLITE_BUSY_RECOVERY",
+        "SQLITE_LOCKED",
+        "SQLITE_LOCKED_SHAREDCACHE",
+    )
+
+    def test_a_reading_that_fails_for_a_moment_is_made_again(self):
+        self.store(recorded=True)
+        whole = read_store(self.db, PARENT)
+        for name in self.PASSING:
+            for times in (1, 3):
+                with self.subTest(error=name, times=times):
+                    with self.failing(sqlite_error(name), times):
+                        self.assertEqual(self.read(PARENT), whole)
+                    self.assertEqual(len(self.waits), times)
+                    # Each try has a connection of its own, closed when it ends.
+                    self.assertEqual(len(self.connections), times + 1)
+                    for connection in self.connections:
+                        with self.assertRaises(sqlite3.ProgrammingError):
+                            connection.execute("SELECT 1")
+
+    def test_the_reading_made_again_is_whole(self):
+        with writer(self.db, session("a", 1), message("a", 5)) as held:
+            real, rows = opencode_store._reading, []
+
+            def _reading(sessions, steps, session_id):
+                rows.append((len(sessions), len(steps)))
+                return real(sessions, steps, session_id)
+
+            def _more() -> None:
+                held.execute(*session("b", 2, parent="a"))
+                held.execute(*message("b", 6))
+
+            self.between = _more
+            with unittest.mock.patch.object(opencode_store, "_reading", _reading):
+                # The try that fails has read everything but the steps.
+                real_connect = sqlite3.connect
+                failed: list[str] = []
+
+                class _FailsOnTheSteps(sqlite3.Connection):
+                    def execute(self, text, *args):
+                        if text == opencode_store.STATEMENTS["steps"].text and not failed:
+                            failed.append(text)
+                            raise sqlite_error("SQLITE_IOERR_SHORT_READ")
+                        return super().execute(text, *args)
+
+                def _connect(*args, **kwargs):
+                    return real_connect(*args, factory=_FailsOnTheSteps, **kwargs)
+
+                with unittest.mock.patch.object(sqlite3, "connect", _connect):
+                    reading = self.read("a")
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(rows, [(2, 2)])
+        self.assertEqual([s.tokens_input for s in reading.sessions], [1, 2])
+
+    def test_it_gives_up_after_three_seconds_with_the_refusal_of_one_try(self):
+        self.store(recorded=True)
+        for name in self.PASSING:
+            with self.subTest(error=name), self.failing(sqlite_error(name)):
+                started = self.now
+                self.assert_refused(name)
+                self.assertGreater(len(self.waits), 1)
+                self.assertLessEqual(self.now - started, 3)
+                self.assertGreater(self.now - started + self.waits[-1], 3)
+
+    def test_the_time_of_the_tries_counts(self):
+        self.store(recorded=True)
+        with self.failing(sqlite_error("SQLITE_IOERR"), takes=1.0):
+            self.assert_refused("SQLITE_IOERR")
+            self.assertEqual(len(self.connections), 3)
+        # SQLite waits for a lock by itself, for longer than the reader tries again.
+        with self.failing(sqlite_error("SQLITE_BUSY"), takes=5.0):
+            self.assert_refused("SQLITE_BUSY")
+            self.assertEqual((len(self.connections), self.waits), (1, []))
+
+    def test_every_other_failure_is_read_once(self):
+        self.store(recorded=True)
+        for name in (
+            "SQLITE_AUTH",
+            "SQLITE_CANTOPEN",
+            "SQLITE_CORRUPT",
+            "SQLITE_ERROR",
+            "SQLITE_FULL",
+            "SQLITE_NOTADB",
+            "SQLITE_READONLY",
+        ):
+            with self.subTest(error=name), self.failing(sqlite_error(name)):
+                self.assert_refused(name)
+                self.assertEqual((len(self.connections), self.waits), (1, []))
+        # Without SQLite's own code an error is of no class, whatever its message or type says.
+        for error in (
+            sqlite3.OperationalError("database is locked"),
+            OSError(5, PLANTED),
+            TimeoutError(PLANTED),
+            StoreShapeError("another shape"),
+        ):
+            with self.subTest(error=type(error).__name__), self.failing(error):
+                with self.assertRaises(StoreShapeError):
+                    self.read()
+                self.assertEqual((len(self.connections), self.waits), (1, []))
+
+    def test_a_damaged_or_refused_store_is_read_once(self):
+        def _damaged() -> None:
+            self.store(recorded=True)
+            Path(f"{self.db}-wal").unlink()
+            self.db.write_bytes(PLANTED.encode() * 500)
+
+        cases = {
+            "no database": _damaged,
+            "no session": lambda: self.store(),
+            "no table": lambda: self.store("DROP TABLE session_message"),
+            "a view": lambda: self.store(
+                "ALTER TABLE session_v2 RENAME TO old", "CREATE VIEW session_v2 AS SELECT 1"
+            ),
+            "a value": lambda: self.store(session("a", PLANTED)),
+        }
+        for case, make in cases.items():
+            make()
+            self.connections.clear()
+            with self.subTest(case=case):
+                with self.assertRaises(StoreShapeError):
+                    self.read()
+                self.assertEqual((len(self.connections), self.waits), (1, []))
+
+    def test_a_request_to_stop_passes_while_it_waits(self):
+        self.store(recorded=True)
+        for stop in (KeyboardInterrupt, SystemExit):
+
+            def _stop(stop=stop) -> None:
+                raise stop
+
+            self.between = _stop
+            with self.subTest(stop=stop), self.failing(sqlite_error("SQLITE_BUSY")):
+                with self.assertRaises(stop) as caught:
+                    self.read()
+                self.assertIsNone(caught.exception.__context__)
+
+    def _mapped_store(self) -> mmap.mmap:
+        """A store whose process is gone and whose ``-shm`` file is mapped still, by the test."""
+        self.store(recorded=True)
+        shm = Path(f"{self.db}-shm")
+        shm.write_bytes(bytes(32768))
+        with open(shm, "r+b") as file:
+            held = mmap.mmap(file.fileno(), 0)
+        self.addCleanup(held.close)
+        return held
+
+    def _sqlite_reads_past_a_mapping(self) -> bool:
+        """Whether SQLite by itself reads such a store, asked without the reader. Any error but the
+        measured one is raised."""
+        held = self._mapped_store()
+        try:
+            uri = f"{self.db.resolve().as_uri()}?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as connection:
+                connection.execute("SELECT count(*) FROM session_v2").fetchone()
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode != sqlite3.SQLITE_IOERR_TRUNCATE:
+                raise
+            return False
+        finally:
+            held.close()
+        return True
+
+    @unittest.skipUnless(os.name == "nt", "only Windows refuses to cut a file that is mapped")
+    def test_a_shm_file_that_is_still_mapped_is_waited_for(self):
+        # What a process stopped a moment ago leaves on a busy machine, held here by the test.
+        if self._sqlite_reads_past_a_mapping():
+            self.skipTest(
+                f"SQLite {sqlite3.sqlite_version} reads past a mapped -shm file here "
+                f"(Python {platform.python_version()}, Windows {platform.version()})"
+            )
+        held = self._mapped_store()
+        self.assert_refused("SQLITE_IOERR_TRUNCATE")
+        self.waits.clear()
+        self.between = held.close
+        self.assertEqual(len(self.read().sessions), 2)
+        self.assertEqual(len(self.waits), 1)
+
+
 class TestWhatItRuns(StoreCase):
     """One function of the module holds a connection, and it runs a fixed list."""
 
@@ -799,6 +1050,26 @@ class TestRunner(OpencodeCase):
         self.assertIs(record.status, ExitStatus.TIMEOUT)
         self.assertEqual((record.tokens_in, record.num_turns, record.cost_usd_est), (40, 2, 0.5))
         self.assertEqual((record.usage["usage_source"], said), ("store", []))
+
+    def test_a_store_that_could_not_be_read_at_first_is_the_runs(self):
+        expired = subprocess.TimeoutExpired(["oc"], 7, output=stream_of("a", step_stream("x")))
+        rows = (session("a", 40, 4, cost=0.5), session("b", 2, cost=0.5, parent="a"))
+        real, failed = opencode_store._strays, []
+
+        def _strays(*args):
+            if failed:
+                return real(*args)
+            failed.append(args)
+            raise sqlite_error("SQLITE_IOERR_TRUNCATE")
+
+        with (
+            unittest.mock.patch.object(opencode_store, "_strays", _strays),
+            unittest.mock.patch.dict(read_store.__kwdefaults__, {"sleep": lambda _s: None}),
+        ):
+            record, said = self.run_all(self.attempt(expired, *rows))
+        self.assertEqual(len(failed), 1)
+        self.assertEqual((record.usage["usage_source"], record.usage["sessions"]), ("store", 2))
+        self.assertEqual(said, [])
 
     def test_a_call_that_streamed_nothing_takes_the_one_session_there_is(self):
         expired = subprocess.TimeoutExpired(["oc"], 7)
