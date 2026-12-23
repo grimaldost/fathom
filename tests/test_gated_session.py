@@ -7,11 +7,14 @@ exercised deterministically without any model spawn. Stdlib-runnable.
 
 import contextlib
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from held_child import HeldChild, first_wait_ends
 
 from fathom.adapters.base import ExitStatus, RunRecord
 from fathom.adapters.claude_cli import hidden_from_children
@@ -704,32 +707,22 @@ def test_masking_covers_the_short_name_of_the_task_dir():
 
 
 def test_a_gate_that_outlives_its_timeout_is_stopped_with_its_children():
-    """The gate's timeout stops the whole process tree, promptly: a shell whose child
-    sleeps must neither hold the matrix until the child is done nor leave the child to
-    write into the scored workspace after the gate returned."""
-    import time
-
+    """The gate's timeout stops the whole process tree: a shell whose child runs on must
+    neither hold the matrix until the child is done nor leave the child to write into the
+    scored workspace after the gate returned. The child here never finishes by itself, so
+    a gate that returned with it stopped did not wait for it."""
     from fathom.strategies import gated_session as gs
 
-    late = (
-        f'"{sys.executable}" -c "import time, pathlib; time.sleep(5); '
-        "pathlib.Path('late.txt').write_text('x')\" && echo done"
-    )
-    saved = gs._GATE_TIMEOUT_S
-    gs._GATE_TIMEOUT_S = 1
-    try:
-        with tempfile.TemporaryDirectory() as d:
-            ws = Path(d)
-            start = time.monotonic()
-            ok, output = GatedSessionExecutor._run_gate(late, ws)
-            elapsed = time.monotonic() - start
-            time.sleep(max(0.0, 6.5 - elapsed))
-            left = sorted(p.name for p in ws.iterdir())
-    finally:
-        gs._GATE_TIMEOUT_S = saved
+    with contextlib.closing(HeldChild()) as child, tempfile.TemporaryDirectory() as d:
+        ws = Path(d)
+        gate = f"echo x>early.txt&& {child.shell_command} && echo done"
+        with first_wait_ends(child, subprocess.TimeoutExpired) as asked:
+            ok, output = GatedSessionExecutor._run_gate(gate, ws)
+        assert child.stopped(), "the gate returned and its child was not stopped"
+        left = sorted(p.name for p in ws.iterdir())
+    assert asked == [gs._GATE_TIMEOUT_S], asked
     assert ok is False
     assert "timed out" in output, output
-    assert elapsed < 4, f"the gate returned after {elapsed:.1f}s"
     assert left == [], left
 
 
