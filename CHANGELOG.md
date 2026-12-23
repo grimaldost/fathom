@@ -63,14 +63,14 @@ versions are not part of this repository's history. Tags start at 0.8.0.
   prices in the providers file. An arm with a `[context]` cannot be proven armed yet, so it needs
   `--skip-arming-check`.
 - What an opencode run consumed is read from the database in its private home, once its last process
-  has ended: tokens and cost summed over every session of the call, those of earlier attempts and
-  of child sessions included, and the turns, `model_id`, `models_seen` and `cli_version` of the
+  has ended: tokens and cost summed over every session of the call, those of earlier attempts, child
+  sessions and forks included, and the turns, `model_id`, `models_seen` and `cli_version` of the
   run row. The database is opened read-only by one function that runs a fixed list of statements,
   and a link or a second name of a file elsewhere in its place is not opened. The row's `usage` has
   three keys of its own: `reasoning_tokens`, `usage_source` (`store` or `stream`) and `sessions`.
   When the database cannot be read, has another shape or lacks a session that an attempt's event
   stream names, the numbers are the stream's, `usage_source` is `stream`, and a warning says why.
-  Forked sessions, which fathom does not make, are not counted, and a warning says so.
+  When the stream gave no number either, `cost_source` is `none`, an unknown cost, and not a 0.
 - A negative token count or cost from opencode counts as 0 and is named in the run row's
   `usage.anomalies`, a key present only then. The scorecard lists such runs with their arm, task and
   repeat under "Usage Anomalies", and `fathom report --per-trial` names them below its table. A

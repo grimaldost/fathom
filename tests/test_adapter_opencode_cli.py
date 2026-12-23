@@ -1271,7 +1271,8 @@ class TestOutcomes(OpencodeCase):
         cases = {
             "a price was declared": (step_stream("a", cost=0.5), 0.5, "configured", 0),
             "tokens without a price": (step_stream("a"), 0.0, "none", 1),
-            "nothing consumed": (step_stream("a", tokens=0), 0.0, "reported", 0),
+            # No database was read here, so nobody knows that nothing was consumed.
+            "no tokens in the stream": (step_stream("a", tokens=0), 0.0, "none", 1),
             "a negative cost": (step_stream("a", cost=-1), 0.0, "none", 1),
         }
         for name, (stdout, usd, source, warned) in cases.items():

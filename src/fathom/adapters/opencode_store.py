@@ -44,10 +44,15 @@ class StoreShapeError(ValueError):
 
 @dataclasses.dataclass(frozen=True)
 class StoreSession:
-    """One session and its totals. A total the store gives as negative is 0 here."""
+    """One session and its totals. A total the store gives as negative is 0 here.
+
+    ``fork_session_id`` is the session a fork was made from. A fork's rows begin with copies of its
+    source's, but its totals cover only what it consumed itself.
+    """
 
     id: str
     parent_id: str | None
+    fork_session_id: str | None
     version: str
     cost: float
     tokens_input: int
@@ -61,11 +66,11 @@ class StoreSession:
 class StoreReading:
     """What a store holds of one call, as plain data.
 
-    ``sessions`` are all but the forks, which ``forks`` counts. ``top_session_id`` is the session
-    without a parent that the caller named, or the only one there is when it named none;
-    ``top_model`` is the model of its last step and ``assistant_rows_top`` the number of its steps.
-    ``assistant_models`` has the model of every step, by ``seq``, which each session counts for
-    itself. ``anomalies`` says where a negative total was.
+    ``sessions`` are all there are, so their sum is all the call consumed. ``top_session_id`` is
+    the one the caller named, or the only one there is when it named none; a child or a fork never
+    is. ``top_model`` is the model of its last step and ``assistant_rows_top`` the number of its
+    steps. ``assistant_models`` has the model of every step's row, by ``seq``, which each session
+    counts for itself. ``anomalies`` says where a negative total was.
     """
 
     sessions: tuple[StoreSession, ...]
@@ -73,7 +78,6 @@ class StoreReading:
     top_model: Model | None
     assistant_models: tuple[Model, ...]
     assistant_rows_top: int
-    forks: int = 0
     anomalies: tuple[str, ...] = ()
 
     @property
@@ -233,32 +237,29 @@ def read_store(db_path: Path, session_id: str | None = None) -> StoreReading:
     ``-shm`` changes. Call it once no process uses the store any more.
     """
     session_rows, step_rows = _read(Path(db_path))
-    own = [row for row in session_rows if row[2] is None]
-    if not own:
-        raise StoreShapeError("no session of the call's own")
-    if odd := sum(not _is_session(row) for row in own):
+    if not session_rows:
+        raise StoreShapeError("it holds no session")
+    if odd := sum(not _is_session(row) for row in session_rows):
         raise StoreShapeError(f"{odd} row(s) of session_v2 with a value of another type")
     anomalies: list[str] = []
     sessions = tuple(
-        _session(row, f"session {n} of {len(own)}", anomalies) for n, row in enumerate(own, 1)
+        _session(row, f"session {n} of {len(session_rows)}", anomalies)
+        for n, row in enumerate(session_rows, 1)
     )
     if not math.isfinite(sum(s.cost for s in sessions)):
         raise StoreShapeError("a cost that no sum can hold")
 
-    known = {row[0] for row in session_rows}
-    # Without its session's row, a step's tokens are in no total.
-    if odd := sum(row[0] not in known or not _is_int(row[2]) for row in step_rows):
-        raise StoreShapeError(f"{odd} row(s) of session_message of no session, or out of order")
     ids = {s.id for s in sessions}
+    # Without its session's row, a step's tokens are in no total.
+    if odd := sum(row[0] not in ids or not _is_int(row[2]) for row in step_rows):
+        raise StoreShapeError(f"{odd} row(s) of session_message of no session, or out of order")
     steps = [
-        (session, _model(data))
-        for session, _, _, data in sorted(step_rows, key=lambda row: row[2])
-        if session in ids
+        (session, _model(data)) for session, _, _, data in sorted(step_rows, key=lambda row: row[2])
     ]
     if odd := sum(model is None for _, model in steps):
         raise StoreShapeError(f"{odd} row(s) of session_message without a model that has both ids")
 
-    tops = [s.id for s in sessions if s.parent_id is None]
+    tops = [s.id for s in sessions if s.parent_id is None and s.fork_session_id is None]
     if session_id is not None:
         top = session_id if session_id in tops else None
     else:
@@ -270,7 +271,6 @@ def read_store(db_path: Path, session_id: str | None = None) -> StoreReading:
         top_model=top_models[-1] if top_models else None,
         assistant_models=tuple(model for _, model in steps if model is not None),
         assistant_rows_top=len(top_models),
-        forks=len(session_rows) - len(own),
         anomalies=tuple(anomalies),
     )
 
@@ -282,10 +282,11 @@ def _is_int(value: object) -> bool:
 def _is_session(row: Sequence[Any]) -> bool:
     """Whether a row of `session_v2` has values that can be summed. SQLite keeps any type in any
     column."""
-    id, parent, _, version, cost, *tokens = row
+    id, parent, source, version, cost, *tokens = row
     return (
         isinstance(id, str)
         and isinstance(parent, str | None)
+        and isinstance(source, str | None)
         and isinstance(version, str)
         and isinstance(cost, int | float)
         and math.isfinite(cost)
@@ -294,12 +295,12 @@ def _is_session(row: Sequence[Any]) -> bool:
 
 
 def _session(row: Sequence[Any], where: str, anomalies: list[str]) -> StoreSession:
-    id, parent, _, version, *totals = row
+    id, parent, source, version, *totals = row
     given = dict(zip(_TOTALS, totals, strict=True))
     anomalies += [f"{where}: negative {name}" for name, value in given.items() if value < 0]
     kept = {name: max(value, 0) for name, value in given.items()}
     kept["cost"] = float(kept["cost"])
-    return StoreSession(id=id, parent_id=parent, version=version, **kept)
+    return StoreSession(id=id, parent_id=parent, fork_session_id=source, version=version, **kept)
 
 
 def _model(data: object) -> Model | None:

@@ -36,6 +36,7 @@ from test_adapter_opencode_cli import (
     step_stream,
 )
 
+from fathom import ledger, report
 from fathom.adapters import opencode_store
 from fathom.adapters.base import ExitStatus
 from fathom.adapters.opencode_cli import OpencodeCliRunner
@@ -70,6 +71,32 @@ def message(id: str, seq, *, model=STUB, kind="assistant", **data) -> tuple:
         model = {"id": model[1], "providerID": model[0], "variant": "default"}
     text = json.dumps({"model": model, "content": [], **data})
     return "INSERT INTO session_message VALUES (?, ?, ?, ?)", (id, kind, seq, text)
+
+
+def _fork_layout() -> list[tuple]:
+    """A session, forks of it and forks of a fork, with the totals and the steps measured.
+
+    A fork's totals cover the steps it made itself, not its copies of its source's, which come
+    first in its rows. Its own model is given another name here, to tell its steps apart.
+    """
+    measured = (
+        ("S", None, (20979, 1890, 210, 21, 0), 25189.5, (), (5, 14, 24, 33, 43, 52)),
+        ("F1", "S", (33966, 3060, 340, 34, 0), 40783.0, (5, 14), (23, 32, 42, 51)),
+        ("F2", "S", (22977, 2070, 230, 23, 0), 27588.5, (5, 14, 24, 33, 43, 52), (61, 70)),
+        ("F3", "F1", (26973, 2430, 270, 27, 0), 32386.5, (5, 14, 23, 32), (41, 50)),
+        ("F4", "F1", (30969, 2790, 310, 31, 0), 37184.5, (), (4, 13)),
+        ("F5", "S", (34965, 3150, 350, 35, 0), 41982.5, (), (4, 13)),
+    )
+    rows = []
+    for id, source, totals, cost, copied, own in measured:
+        rows.append(session(id, *totals, cost=cost, fork=source))
+        rows += [message(id, seq) for seq in copied]
+        rows += [message(id, seq, model=STUB if source is None else ("stub", id)) for seq in own]
+    return rows
+
+
+FORKS = _fork_layout()
+FORKS_SUMMED = [170829, 15390, 1710, 171, 0]
 
 
 @contextlib.contextmanager
@@ -137,15 +164,15 @@ class TestReading(StoreCase):
         self.assertCountEqual(
             rows,
             [
-                (PARENT, None, "2.2.5", 5.4e-05, 3, 3, 0, 0, 0),
-                (CHILD, PARENT, "2.2.5", 3.6e-05, 2, 2, 0, 0, 0),
+                (PARENT, None, None, "2.2.5", 5.4e-05, 3, 3, 0, 0, 0),
+                (CHILD, PARENT, None, "2.2.5", 3.6e-05, 2, 2, 0, 0, 0),
             ],
         )
         self.assertEqual(reading.top_session_id, PARENT)
         self.assertEqual(reading.top_model, STUB)
         self.assertEqual(reading.assistant_rows_top, 3)
         self.assertEqual(reading.assistant_models, (STUB,) * 5)
-        self.assertEqual((reading.forks, reading.anomalies), (0, ()))
+        self.assertEqual(reading.anomalies, ())
 
     def test_each_total_is_read_from_its_own_column(self):
         reading = read_store(self.store(session("a", 1, 2, 3, 4, 5, cost=0.5)))
@@ -168,19 +195,29 @@ class TestReading(StoreCase):
         self.assertEqual([getattr(only, n) for n in TOTALS], [14985, 1350, 150, 15, 0])
         self.assertEqual((only.cost, reading.assistant_rows_top), (17992.5, 5))
 
-    def test_a_fork_is_skipped_and_changes_nothing_of_its_source(self):
-        # As measured: a fork's totals cover its own rows only, and its source's do not change.
-        # Its rows are copies of the source's and then its own.
-        source = [session("a", 20979, 1890, 210, 21, 0, cost=25189.5), message("a", 5)]
-        forked = [
-            session("f", 33966, 3060, 340, 34, 0, cost=40783.0, fork="a"),
-            message("f", 5),
-            message("f", 23, model=("stub", "another")),
-        ]
-        alone = read_store(self.store(*source))
-        with_fork = read_store(self.store(*source, *forked))
-        self.assertEqual(with_fork, dataclasses.replace(alone, forks=1))
-        self.assertEqual(with_fork.top_session_id, "a")
+    def test_a_fork_is_summed_and_is_never_the_top_session(self):
+        reading = read_store(self.store(*FORKS))
+        sums = [sum(getattr(s, name) for s in reading.sessions) for name in TOTALS]
+        self.assertEqual(sums, FORKS_SUMMED)
+        self.assertEqual(sum(s.cost for s in reading.sessions), 205114.5)
+        self.assertEqual(
+            {s.id: s.fork_session_id for s in reading.sessions},
+            {"S": None, "F1": "S", "F2": "S", "F3": "F1", "F4": "F1", "F5": "S"},
+        )
+        # The source is the only session that is no fork, so it is the top one without a name too.
+        for named in (None, "S"):
+            reading = read_store(self.db, named)
+            self.assertEqual((reading.top_session_id, reading.assistant_rows_top), ("S", 6))
+            self.assertEqual(reading.top_model, STUB)
+        for fork in ("F1", "F3"):
+            reading = read_store(self.db, fork)
+            found = (reading.top_session_id, reading.top_model, reading.assistant_rows_top)
+            self.assertEqual(found, (None, None, 0))
+
+    def test_a_store_that_holds_forks_alone_is_summed(self):
+        reading = read_store(self.store(session("f", 3, fork="gone"), message("f", 5)))
+        self.assertEqual([s.tokens_input for s in reading.sessions], [3])
+        self.assertIsNone(reading.top)
 
     def test_last_and_first_seen_are_by_seq_and_not_by_place(self):
         reading = read_store(
@@ -237,15 +274,16 @@ class TestReading(StoreCase):
         )
         self.assertEqual(
             [(s.cost, s.tokens_input, s.tokens_output) for s in reading.sessions],
-            [(0.5, 5, 0), (0.0, 7, 7)],
+            [(0.5, 5, 0), (0.0, 7, 7), (0.0, 0, 0)],
         )
         self.assertEqual(reading.sessions[1].tokens_cache_read, 0)
         self.assertEqual(
             reading.anomalies,
             (
-                "session 1 of 2: negative tokens_output",
-                "session 2 of 2: negative cost",
-                "session 2 of 2: negative tokens_cache_read",
+                "session 1 of 3: negative tokens_output",
+                "session 2 of 3: negative cost",
+                "session 2 of 3: negative tokens_cache_read",
+                "session 3 of 3: negative tokens_input",
             ),
         )
 
@@ -376,6 +414,8 @@ class TestShape(StoreCase):
             "a cost without end": session("a", cost=float("inf")),
             "a version as bytes": session("a", version=b"\xff"),
             "a parent as bytes": session("a", parent=b"\xff"),
+            "a fork's source as bytes": session("a", fork=b"\xff"),
+            "tokens in words, in a fork": session("a", PLANTED, fork="ok"),
             "an id as bytes": session(b"\xff"),
         }
         for name, row in cases.items():
@@ -399,9 +439,8 @@ class TestShape(StoreCase):
         # The session's totals went with it: a sum over the others would be too low.
         self.assert_shape_error(session("a", 1), message(PLANTED, 5), says="session_message")
 
-    def test_a_store_without_a_session_of_the_calls_own(self):
+    def test_a_store_without_a_session(self):
         self.assert_shape_error(says="no session")
-        self.assert_shape_error(session("f", 1, fork="gone"), says="no session")
 
     def test_a_table_replaced_by_something_that_reads_elsewhere(self):
         columns = "id, parent_id, fork_session_id, version, cost, " + ", ".join(TOTALS)
@@ -584,6 +623,17 @@ KEYS = [
 ]
 
 
+# An answer whose last step gives neither tokens nor a cost.
+ANSWER_WITHOUT_A_NUMBER = "".join(
+    json.dumps({"type": kind, "sessionID": "s", "timestamp": 1, "part": part}) + "\n"
+    for kind, part in (
+        ("step_start", {}),
+        ("text", {"text": "a"}),
+        ("step_finish", {"reason": "stop"}),
+    )
+)
+
+
 def stream_of(id: str, stdout: str) -> str:
     """*stdout* with every event of the session *id*."""
     events = [json.loads(line) for line in stdout.splitlines()]
@@ -734,14 +784,109 @@ class TestRunner(OpencodeCase):
         stores = {
             "the first is gone": (two,),
             "the last is gone": (one,),
-            "the last is a fork": (one, session("two", 3, fork="one")),
-            "the last is a child": (one, session("two", 3, parent="one")),
         }
         for name, rows in stores.items():
             with self.subTest(store=name):
                 record, said = self.run_all(self.attempt(failed, one), self.attempt(last, *rows))
                 self.assert_fell_back(record, said)
                 self.assertEqual(record.tokens_in, 52)
+
+    def test_a_fork_made_inside_an_attempt_is_summed_and_gives_nothing_else(self):
+        # An agent with a shell can fork its session, in the attempt that failed or in the last.
+        failed = done(stream_of("one", error_stream(status=503)), 1)
+        fork = {"fork": "one", "version": "2.2.4"}
+        first = (
+            session("one", 7, 1, cost=0.25),
+            message("one", 5),
+            session("f", 100, 10, cost=2.0, **fork),
+            message("f", 5),
+            message("f", 9, model=("p", "of-a-fork")),
+            session("g", 1000, 100, cost=4.0, fork="f", version="2.2.4"),
+            message("g", 99, model=("p", "of-a-fork")),
+        )
+        second = (session("two", 2, 1, cost=0.5), message("two", 5), message("two", 14))
+        record, said = self.run_all(
+            self.attempt(failed, *first),
+            self.attempt(done(stream_of("two", step_stream("b"))), *first, *second),
+        )
+        self.assertEqual((record.tokens_in, record.tokens_out), (1109, 112))
+        self.assertEqual((record.cost_usd_est, record.cost_source), (6.75, "configured"))
+        self.assertEqual((record.usage["sessions"], record.usage["usage_source"]), (4, "store"))
+        self.assertEqual((record.num_turns, record.model_id), (2, "stub/stub-model"))
+        self.assertEqual(record.cli_version, "2.2.5")
+        # What a fork consumed is in the sums, so its model was seen.
+        self.assertEqual(record.models_seen, ["stub/stub-model", "p/of-a-fork"])
+        self.assertEqual(said, [])
+
+    def test_the_measured_forks_are_all_in_the_row(self):
+        stream = stream_of("S", step_stream("a"))
+        record, said = self.run_all(self.attempt(done(stream), *FORKS))
+        fresh, out, reasoning, read, write = FORKS_SUMMED
+        self.assertEqual([record.usage[k] for k in KEYS], [fresh, out, read, write, reasoning])
+        self.assertEqual((record.usage["sessions"], record.cost_usd_est), (6, 205114.5))
+        self.assertEqual((record.num_turns, record.model_id), (6, "stub/stub-model"))
+        self.assertEqual(said, [])
+
+    def test_a_session_the_stream_names_that_is_a_fork_or_a_child_is_summed_too(self):
+        # Neither is a top session, but the sums lack nothing.
+        for kind in ("fork", "parent"):
+            with self.subTest(link=kind):
+                rows = (session("one", 60, 6), session("s", 3, 3, **{kind: "one"}), message("s", 5))
+                stream = stream_of("s", step_stream("a", cost=0.5))
+                record, _ = self.run_all(self.attempt(done(stream), *rows))
+                self.assertEqual((record.tokens_in, record.usage["usage_source"]), (63, "store"))
+                self.assertEqual((record.num_turns, record.model_id), (1, ""))
+                self.assertEqual(record.cli_version, "")
+
+    def test_a_consumption_nobody_read_is_an_unknown_cost(self):
+        ends = {
+            "an answer without a number": done(ANSWER_WITHOUT_A_NUMBER),
+            "a failure without a number": done(error_stream(status=400), 1),
+            "no output": done("", 1),
+            "a call stopped before any output": subprocess.TimeoutExpired(["oc"], 7),
+        }
+        for name, end in ends.items():
+            with self.subTest(end=name):
+                record, said = self.run_all(end)
+                self.assert_fell_back(record, said)
+                self.assertEqual((record.tokens_in, record.cost_usd_est), (0, 0.0))
+                self.assertEqual(record.cost_source, "none")
+                self.assertEqual(len([w for w in said if "cost_source=none" in w]), 1, said)
+                # The same end over a store that was read, and holds nothing, is a known 0.
+                record, said = self.run_all(self.attempt(end, session("s")))
+                self.assertEqual((record.cost_source, said), ("reported", []))
+
+    def test_the_reports_read_it_as_unknown_and_a_read_zero_as_zero(self):
+        end = done(ANSWER_WITHOUT_A_NUMBER)
+        kinds = [end, self.attempt(end, session("s"))]
+        keys = {"bank": "b", "task_id": "t", "dataset_version": "1", "config_hash": "c" * 64}
+        shared = {**keys, "tool_git_sha": "", "pin_level": "strong", "cli_version": ""}
+        folder = self.root / "ledger"
+        for repeat, kind in enumerate(kinds):
+            record, _ = self.run_all(kind)
+            self.assertIs(record.status, ExitStatus.OK)
+            run = ledger.RunRecord(
+                **shared,
+                repeat=repeat,
+                usage=record.usage,
+                turns=record.num_turns,
+                duration=1.0,
+                exit_code=0,
+                cost_usd_est=record.cost_usd_est,
+                cost_source=record.cost_source,
+            )
+            trial = ledger.TrialRecord(
+                **shared, repeat=repeat, status="completed", verifier_results={"ok": True}
+            )
+            ledger.append_record("b", run, ledger_dir=folder)
+            ledger.append_record("b", trial, ledger_dir=folder)
+        unread, read = report.per_trial_rows("b", folder)
+        self.assertEqual((unread.usd_missing, read.usd_missing), (True, False))
+        table = report.render_per_trial("b", [unread, read])
+        self.assertEqual(table.count("| 0.0000* |"), 1)
+        self.assertEqual(table.count("| 0.0000 |"), 1)
+        card = report.render("b", ledger_dir=folder, report_dir=self.root / "report")
+        self.assertIn("cost recorded on 1 of 2 runs", card.read_text(encoding="utf-8"))
 
     def test_a_call_that_never_started_has_no_usage(self):
         record, said = self.run_all(FileNotFoundError("oc"))
@@ -760,10 +905,8 @@ class TestRunner(OpencodeCase):
                 self.assertEqual((record.cost_usd_est, record.cost_source), (usd, source))
                 self.assertEqual(len([w for w in said if "no cost" in w]), warned)
 
-    def test_what_was_left_out_or_does_not_add_up_is_said(self):
-        fork = session("f", 900, fork="s")
+    def test_a_store_that_has_less_than_the_stream_is_said(self):
         cases = {
-            "a fork": ((session("s", 5, 5), fork), ["forked"]),
             "fewer tokens than the stream": ((session("s", 5, 1),), ["fewer tokens"]),
             "neither": ((session("s", 5, 5),), []),
         }

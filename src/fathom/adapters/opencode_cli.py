@@ -1184,8 +1184,8 @@ def _read_consumed(home: PrivateHome, streams: Sequence[OpencodeStream]) -> Stor
         if problem is not None:
             raise StoreShapeError(problem)
         reading = read_store(home.database, named[-1])
-        tops = {s.id for s in reading.sessions if s.parent_id is None}
-        if gone := {id for id in named if id is not None} - tops:
+        held = {s.id for s in reading.sessions}
+        if gone := {id for id in named if id is not None} - held:
             raise StoreShapeError(f"it lacks {len(gone)} of the sessions the streams name")
     except StoreShapeError as exc:
         warnings.warn(
@@ -1199,12 +1199,6 @@ def _read_consumed(home: PrivateHome, streams: Sequence[OpencodeStream]) -> Stor
         # The only session is an earlier attempt's, and the last one left none.
         reading = dataclasses.replace(
             reading, top_session_id=None, top_model=None, assistant_rows_top=0
-        )
-    if reading.forks:
-        warnings.warn(
-            f"opencode's database holds {reading.forks} forked session(s), which fathom does not "
-            "make; what they consumed is not counted",
-            stacklevel=2,
         )
     return reading
 
@@ -1268,6 +1262,14 @@ def _build_record(
             f"no cost reported for a spawn that consumed {tokens['input_tokens']} in / "
             f"{tokens['output_tokens']} out tokens; recorded as cost_source=none. Declare the "
             f"model's prices in {PROVIDERS_VAR} to have one",
+            stacklevel=2,
+        )
+    elif streams and reading is None:
+        # Nobody read what the call consumed, so its cost is unknown and not 0.
+        cost_source = "none"
+        warnings.warn(
+            "no cost reported for a spawn whose consumption could not be read: its event stream "
+            "gave no number either; recorded as cost_source=none",
             stacklevel=2,
         )
     else:
