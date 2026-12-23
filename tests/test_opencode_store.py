@@ -14,6 +14,7 @@ import dataclasses
 import json
 import mmap
 import os
+import platform
 import sqlite3
 import subprocess
 import sys
@@ -738,15 +739,41 @@ class TestAnotherTry(StoreCase):
                     self.read()
                 self.assertIsNone(caught.exception.__context__)
 
-    @unittest.skipUnless(os.name == "nt", "only Windows refuses to cut a file that is mapped")
-    def test_a_shm_file_that_is_still_mapped_is_waited_for(self):
-        # What a process stopped a moment ago leaves on a busy machine, held here by the test.
+    def _mapped_store(self) -> mmap.mmap:
+        """A store whose process is gone and whose ``-shm`` file is mapped still, by the test."""
         self.store(recorded=True)
         shm = Path(f"{self.db}-shm")
         shm.write_bytes(bytes(32768))
         with open(shm, "r+b") as file:
             held = mmap.mmap(file.fileno(), 0)
         self.addCleanup(held.close)
+        return held
+
+    def _sqlite_reads_past_a_mapping(self) -> bool:
+        """Whether SQLite by itself reads such a store, asked without the reader. Any error but the
+        measured one is raised."""
+        held = self._mapped_store()
+        try:
+            uri = f"{self.db.resolve().as_uri()}?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as connection:
+                connection.execute("SELECT count(*) FROM session_v2").fetchone()
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode != sqlite3.SQLITE_IOERR_TRUNCATE:
+                raise
+            return False
+        finally:
+            held.close()
+        return True
+
+    @unittest.skipUnless(os.name == "nt", "only Windows refuses to cut a file that is mapped")
+    def test_a_shm_file_that_is_still_mapped_is_waited_for(self):
+        # What a process stopped a moment ago leaves on a busy machine, held here by the test.
+        if self._sqlite_reads_past_a_mapping():
+            self.skipTest(
+                f"SQLite {sqlite3.sqlite_version} reads past a mapped -shm file here "
+                f"(Python {platform.python_version()}, Windows {platform.version()})"
+            )
+        held = self._mapped_store()
         self.assert_refused("SQLITE_IOERR_TRUNCATE")
         self.waits.clear()
         self.between = held.close
