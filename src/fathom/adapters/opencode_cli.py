@@ -3,9 +3,11 @@
 What keeps an arm from being anything but what its file declares:
 
 * a private home per call (:class:`PrivateHome`): ``HOME``, the ``XDG_*`` folders, the database
-  and the configuration folder all lie in it, and every inherited ``OPENCODE_*``, ``XDG_*`` and
-  ``CLAUDE_*`` variable is dropped, since one of them could configure the arm from outside
-  ``config_hash`` (:func:`make_opencode_env`);
+  and the configuration folder all lie in it, and what opencode reads there is made anew before
+  every attempt;
+* an environment made from a list of names (:func:`make_opencode_env`): a variable of the host
+  that is not on it could configure the arm from outside ``config_hash``, or hand its agent a
+  secret, whatever the variable is called;
 * one agent per call, whose permissions deny everything the arm does not allow
   (:func:`render_agent_config`), checked in the one form that was measured to hold, before
   planning and again before every spawn (:func:`agent_config_problem`);
@@ -14,7 +16,9 @@ What keeps an arm from being anything but what its file declares:
   one of those in reach is refused (:func:`outside_configuration`). opencode has a switch that
   ignores them, but it also takes away the workspace's own ``AGENTS.md``;
 * only loopback providers, declared by the operator in a file whose every key is known
-  (:func:`load_providers`), so no arm can reach a provider that bills.
+  (:func:`load_providers`), so no arm's model requests can reach a provider that bills;
+* only the release all of this was measured on (:data:`MEASURED_VERSIONS`), asked of the
+  executable before a call's first prompt.
 
 A refusal is an infrastructure outcome and spawns nothing. ``fathom run`` makes the same checks
 before it plans (:func:`opencode_preflight`), and refuses there what it can see without a
@@ -45,9 +49,9 @@ from typing import TYPE_CHECKING, Any
 
 from fathom.adapters.base import ExitStatus, RunRecord
 from fathom.adapters.claude_cli import _TRANSIENT, _USAGE_LIMIT
-from fathom.adapters.isolation import apply_env_template, env_for_agent_code
+from fathom.adapters.isolation import HARNESS_ENV_PREFIX, apply_env_template, withhold_hidden_dirs
 from fathom.adapters.opencode_stream import OpencodeStream, parse_opencode_stream
-from fathom.adapters.process import Spawn, cleanup_dir, terminate_process_tree
+from fathom.adapters.process import Spawn, terminate_process_tree
 from fathom.adapters.staging import stage_arm_files
 
 if TYPE_CHECKING:
@@ -60,6 +64,10 @@ BINARY_VAR = "FATHOM_OPENCODE_BINARY"
 PROVIDERS_VAR = "FATHOM_OPENCODE_PROVIDERS"
 
 _NOT_FOUND = "opencode CLI not found"
+
+# The releases the permission form was measured on. Another one may not know it, and opencode
+# ignores in silence a form it does not know.
+MEASURED_VERSIONS = ("2.2.5",)
 
 
 class OpencodeRefusal(ValueError):
@@ -255,8 +263,8 @@ _RESERVED_PREFIXES = ("OPENCODE_", "XDG_")
 _RESERVED_NAMES = frozenset({"HOME", "USERPROFILE", "PWD", "NO_PROXY"})
 
 
-def _provider_of(model: str) -> str:
-    return model.partition("/")[0]
+def _is_reserved(name: str) -> bool:
+    return name.upper().startswith(_RESERVED_PREFIXES) or name.upper() in _RESERVED_NAMES
 
 
 def arm_refusal(scenario: ResolvedScenario) -> str | None:
@@ -266,11 +274,7 @@ def arm_refusal(scenario: ResolvedScenario) -> str | None:
     """
     problem = _unknown_tools(scenario.tools.allowed, scenario.tools.disallowed)
     provider, _, name = str(scenario.model).partition("/")
-    reserved = [
-        n
-        for n, _ in scenario.env.vars
-        if n.upper().startswith(_RESERVED_PREFIXES) or n.upper() in _RESERVED_NAMES
-    ]
+    reserved = [n for n, _ in scenario.env.vars if _is_reserved(n)]
     if problem is not None:
         pass
     elif not provider or not name:
@@ -293,6 +297,12 @@ def arm_refusal(scenario: ResolvedScenario) -> str | None:
 
 _PROVIDER_KEYS = frozenset({"name", "env", "package", "settings", "models"})
 _MODEL_KEYS = frozenset({"name", "cost"})
+# The one implementation measured to send its requests to the base URL. opencode can load others,
+# from a registry or a file, and nothing holds those to it.
+PROVIDER_PACKAGE = "@opencode/ai/providers/openai-compatible"
+# What a provider's `env` may not name, besides what [env] may not: a variable passed on as its key
+# would carry fathom's own state, or Claude Code's configuration, into the call.
+_WITHHELD_PREFIXES = (HARNESS_ENV_PREFIX, "CLAUDE_")
 
 # Written out rather than taken apart with a URL parser: opencode's may read an unusual spelling
 # (a user part, a backslash, a tab) as another host than Python's does.
@@ -360,11 +370,16 @@ def _provider_problem(entry: object) -> str | None:
     unknown = sorted(set(entry) - _PROVIDER_KEYS)
     if unknown:
         return f"has keys that are not known: {unknown}; known: {sorted(_PROVIDER_KEYS)}"
-    if not all(isinstance(entry.get(key, ""), str) for key in ("name", "package")):
-        return "has a name or a package that is not text"
+    if not isinstance(entry.get("name", ""), str):
+        return "has a name that is not text"
+    if entry.get("package") != PROVIDER_PACKAGE:
+        return f"must have the 'package' {PROVIDER_PACKAGE!r}, the one that was measured"
     names = entry.get("env", [])
     if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
         return "has an 'env' that is not a list of variable names"
+    withheld = [n for n in names if _is_reserved(n) or n.upper().startswith(_WITHHELD_PREFIXES)]
+    if withheld:
+        return f"names variables no opencode process is given in its 'env': {', '.join(withheld)}"
     settings = entry.get("settings")
     if not isinstance(settings, dict) or set(settings) != {"baseURL"}:
         return "must have 'settings' with the one key 'baseURL'"
@@ -380,20 +395,44 @@ def _provider_problem(entry: object) -> str | None:
     for model_id, model in models.items():
         if not isinstance(model, dict) or not set(model) <= _MODEL_KEYS:
             return f"has a model {model_id!r} with more than {sorted(_MODEL_KEYS)}"
-        if not isinstance(model.get("name", ""), str) or not _is_prices(model.get("cost", {})):
-            return f"has a model {model_id!r} whose name is not text or whose cost is not prices"
+        if not isinstance(model.get("name", ""), str):
+            return f"has a model {model_id!r} whose name is not text"
+        cost = model.get("cost", {})
+        if not isinstance(cost, dict) or not all(map(_is_price, cost.values())):
+            return f"has a model {model_id!r} whose 'cost' is not an object of finite prices"
     return None
 
 
-def _is_prices(cost: object) -> bool:
-    return isinstance(cost, dict) and all(
-        isinstance(p, (int, float)) and not isinstance(p, bool) and math.isfinite(p) and p >= 0
-        for p in cost.values()
-    )
+def _is_price(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        price = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(price) and price >= 0
 
 
 def _provider_variables(providers: Mapping[str, Mapping[str, Any]]) -> list[str]:
     return list(dict.fromkeys(n for entry in providers.values() for n in entry.get("env", ())))
+
+
+def _undeclared(arm: ResolvedScenario, providers: Mapping[str, Mapping[str, Any]]) -> str | None:
+    """Why the providers file does not cover *arm*'s model, or ``None`` when it does."""
+    provider, _, rest = arm.model.partition("/")
+    if provider not in providers:
+        return (
+            f"scenario {arm.name!r} names provider {provider!r}, which {PROVIDERS_VAR} does not "
+            f"declare; declared: {', '.join(sorted(providers))}"
+        )
+    models = providers[provider].get("models", {})
+    model = rest.partition("#")[0]
+    if model in models:
+        return None
+    return (
+        f"scenario {arm.name!r} names model {model!r}, which {PROVIDERS_VAR} does not declare for "
+        f"provider {provider!r}; declared: {', '.join(sorted(models)) or 'none'}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -427,13 +466,27 @@ class PrivateHome:
     def context_dir(self) -> Path:
         return self.path / "context"
 
-    def create(self) -> None:
-        folders = [self.profile, self.config_dir, self.context_dir]
-        folders += [self.xdg / name for name in ("config", "data", "state", "cache")]
-        for folder in folders:
-            folder.mkdir(parents=True)
+    def rebuild(self, providers: Mapping[str, Any]) -> None:
+        """Make anew everything opencode reads in the home, except its database.
 
-    def write_providers(self, providers: Mapping[str, Any]) -> None:
+        Run before every spawn: an attempt can have left configuration, agents or plugins there
+        for the next one. The database stays because it holds what each attempt consumed.
+        ``OSError`` when something cannot be cleared.
+        """
+        # Top down, so that a link left in place of a folder is gone before anything under it is
+        # touched.
+        for folder in (self.xdg, self.xdg / "data"):
+            if not folder.is_dir() or _is_link(folder):
+                _clear(folder)
+                folder.mkdir()
+        databases = {self.database.name + end for end in ("", "-wal", "-shm")}
+        for entry in list(os.scandir(self.xdg / "data")):
+            if entry.name not in databases or not entry.is_file(follow_symlinks=False):
+                _clear(Path(entry.path))
+        fresh = [self.xdg / name for name in ("config", "state", "cache")]
+        for folder in (self.profile, self.config_dir, *fresh):
+            _clear(folder)
+            folder.mkdir()
         config = {"update": "disable", "providers": providers}
         (self.config_dir / "opencode.json").write_text(
             json.dumps(config, indent=2) + "\n", encoding="utf-8"
@@ -453,8 +506,47 @@ class PrivateHome:
         }
 
 
-_DROPPED_PREFIXES = ("OPENCODE_", "XDG_", "CLAUDE_")
-_SECRET_NAME = re.compile(r"(_KEY$|_TOKEN$|_SECRET$|_PASSWORD$|^GH_|^GITHUB_)", re.IGNORECASE)
+# The variables of the host an opencode process is given, and no others: what a program needs of
+# the system, the temporary folders and the locale.
+_HOST_NAMES = frozenset(
+    {
+        "SYSTEMROOT",
+        "WINDIR",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "PATHEXT",
+        "OS",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "PROCESSOR_IDENTIFIER",
+        "PROCESSOR_LEVEL",
+        "PROCESSOR_REVISION",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "COMMONPROGRAMW6432",
+        "ALLUSERSPROFILE",
+        "PUBLIC",
+        "COMPUTERNAME",
+        "USERDOMAIN",
+        "USERNAME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PATH",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "TZ",
+    }
+    | (set() if os.name == "nt" else {"USER", "SHELL", "TERM"})
+)
+_LOCALE_PREFIX = "LC_"
+# Written in either case on every system.
+_PROXY_NAMES = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"})
 _SWITCHES = {
     "OPENCODE_DISABLE_MODELS_FETCH": "1",
     # Without it opencode reads the skills under the person's own .claude folder.
@@ -469,27 +561,30 @@ def _variable(name: str) -> str:
 
 
 def _inherited_env(provider_variables: Iterable[str]) -> dict[str, str]:
-    """What an opencode process keeps of the host environment.
+    """What an opencode process is given of the host environment.
 
-    :func:`env_for_agent_code`, which already leaves out fathom's own state and the billing
-    variables, without the names that configure opencode and without any that looks like a
-    secret, except the ones the providers file names. ``OpencodeRefusal`` when one of those is
-    not there to pass on.
+    The names listed above, the locale, the proxy variables, and the variables the providers file
+    names; everything else stays out, whatever it is called. A value that names a directory
+    fathom withholds from its children, the data root first, stays out too, and ``PATH`` loses its
+    entries there. ``OpencodeRefusal`` when a variable the providers file names is not there.
     """
     named = list(provider_variables)
-    kept = {_variable(n) for n in named}
-    env = {
-        name: value
-        for name, value in env_for_agent_code().items()
-        if not name.upper().startswith(_DROPPED_PREFIXES)
-        and (_variable(name) in kept or not _SECRET_NAME.search(name))
-    }
+    passed = _HOST_NAMES | {_variable(n) for n in named}
+    env = withhold_hidden_dirs(
+        {
+            name: value
+            for name, value in os.environ.items()
+            if _variable(name) in passed
+            or _variable(name).startswith(_LOCALE_PREFIX)
+            or name.upper() in _PROXY_NAMES
+        }
+    )
     held = {_variable(name) for name, value in env.items() if value}
     missing = [n for n in named if _variable(n) not in held]
     if missing:
         raise OpencodeRefusal(
-            f"{PROVIDERS_VAR} names variables that are not set, or that no child of fathom is "
-            f"given: {', '.join(missing)}"
+            f"{PROVIDERS_VAR} names variables that are not set, or whose value names a directory "
+            f"fathom withholds: {', '.join(missing)}"
         )
     return env
 
@@ -526,8 +621,7 @@ def make_opencode_env(
         **_SWITCHES,
         "OPENCODE_CONFIG_CONTENT": json.dumps(config),
     }
-    env = {k: v for k, v in _inherited_env(provider_variables).items() if k.upper() not in own}
-    return _except_loopback(env) | own
+    return _except_loopback(_inherited_env(provider_variables)) | own
 
 
 # ---------------------------------------------------------------------------
@@ -607,12 +701,14 @@ def opencode_preflight(arms: Sequence[ResolvedScenario]) -> list[str]:
     return problems
 
 
-def _planned_problem(arm: ResolvedScenario, providers: Mapping[str, object] | None) -> str | None:
+def _planned_problem(
+    arm: ResolvedScenario, providers: Mapping[str, Mapping[str, Any]] | None
+) -> str | None:
     refusal = arm_refusal(arm)
+    if refusal is None and providers is not None:
+        refusal = _undeclared(arm, providers)
     if refusal is not None:
         return refusal
-    if providers is not None and _provider_of(arm.model) not in providers:
-        return _undeclared(arm, providers)
     inject = arm.context.inject
     if inject and not Path(inject).is_file():
         return f"scenario {arm.name!r} declares a [context] file that is missing: {inject}"
@@ -623,13 +719,6 @@ def _planned_problem(arm: ResolvedScenario, providers: Mapping[str, object] | No
     )
     problem = agent_config_problem(config, injects=bool(inject))
     return None if problem is None else f"scenario {arm.name!r}: {_config_refusal(problem)}"
-
-
-def _undeclared(arm: ResolvedScenario, providers: Iterable[str]) -> str:
-    return (
-        f"scenario {arm.name!r} names provider {_provider_of(arm.model)!r}, which "
-        f"{PROVIDERS_VAR} does not declare; declared: {', '.join(sorted(providers))}"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -690,16 +779,85 @@ def _text(output: str | bytes | None) -> str:
     return output or ""
 
 
-def _remove_home(path: str) -> None:
-    """Remove a private home. :func:`cleanup_dir` leaves a tree that holds a read-only file on
-    Windows, and git, which opencode keeps a store of, writes its objects read-only."""
-    for folder, _, names in os.walk(path):
-        for name in names:
+# ---------------------------------------------------------------------------
+# Removing a private home
+# ---------------------------------------------------------------------------
+
+# How often a removal that met a locked file is tried again, and how long it waits before each.
+_REMOVE_RETRIES = 3
+_REMOVE_WAIT_S = 0.5
+
+
+def _is_link(path: str | Path) -> bool:
+    return os.path.islink(path) or os.path.isjunction(path)
+
+
+def _remove_tree(path: str | Path) -> None:
+    """Remove *path*, a folder of a private home or the home itself, and nothing outside it.
+
+    An agent can leave a link or a junction there to any folder of the machine: each is removed as
+    the entry it is, and nothing behind one is read, changed or removed. A file or a folder that
+    is read-only is made removable first, and only that one (:func:`_make_removable`). A locked
+    file is waited for. Never raises: whoever needs *path* gone looks afterwards.
+    """
+    path = str(path)
+    retries = _REMOVE_RETRIES
+    while os.path.lexists(path):
+        freed: list[bool] = []
+
+        def _on_error(_func: object, entry: str, _exc: BaseException, freed=freed) -> None:
+            freed.append(_make_removable(entry, path))
+
+        if os.path.isdir(path) and not _is_link(path):
+            shutil.rmtree(path, onexc=_on_error)
+        else:
             try:
-                os.chmod(os.path.join(folder, name), stat.S_IREAD | stat.S_IWRITE)
-            except OSError:
+                os.unlink(path)
+            except OSError as exc:
+                _on_error(os.unlink, path, exc)
+        # Every entry is freed at most once, so the passes this adds come to an end.
+        if any(freed):
+            continue
+        if retries == 0 or not os.path.lexists(path):
+            return
+        retries -= 1
+        time.sleep(_REMOVE_WAIT_S)
+
+
+def _make_removable(entry: str, root: str) -> bool:
+    """Give the permission that removing *entry* takes; whether that changed anything.
+
+    On Windows it is the entry's own read-only mark. Elsewhere it is the folder that holds the
+    entry that must be writable, and a folder itself that must be readable. Never through a link,
+    and never on a file with a second name, whose mark the file outside would lose with it.
+    """
+    changed = False
+    holder = [] if entry == root or os.name == "nt" else [os.path.dirname(entry)]
+    # Where the system can, the change itself refuses to follow a link too.
+    follow = os.chmod not in os.supports_follow_symlinks
+    for target in (*holder, entry):
+        try:
+            info = os.lstat(target)
+            if _is_link(target):
                 continue
-    cleanup_dir(path)
+            folder = stat.S_ISDIR(info.st_mode)
+            if not folder and (os.name != "nt" or info.st_nlink > 1):
+                continue
+            mode = stat.S_IMODE(info.st_mode)
+            wanted = mode | (stat.S_IRWXU if folder else stat.S_IWUSR)
+            if wanted != mode:
+                os.chmod(target, wanted, follow_symlinks=follow)
+                changed = True
+        except OSError:
+            continue
+    return changed
+
+
+def _clear(path: Path) -> None:
+    """:func:`_remove_tree`, and ``OSError`` when something of *path* is still there."""
+    _remove_tree(path)
+    if os.path.lexists(path):
+        raise OSError(f"{path} could not be removed")
 
 
 # ---------------------------------------------------------------------------
@@ -709,6 +867,8 @@ def _remove_home(path: str) -> None:
 # Error types opencode gives a provider's failure. Only `provider.no-route` (an unknown model, or
 # a provider with no route) was recorded; the others are read from its executable.
 _NO_ROUTE = "provider.no-route"
+# The local model server does not answer.
+_NO_SERVER = "provider.transport"
 _AUTH_TYPE = re.compile(r"auth|forbidden|credential", re.IGNORECASE)
 _LIMIT_TYPE = re.compile(r"\.quota$|\.(?!rate-)[a-z-]*limit$", re.IGNORECASE)
 _RATE_TYPE = "provider.rate-limit"
@@ -720,7 +880,7 @@ _RATE_LIMIT_WORDS = re.compile(r"rate.?limit (?:reached|exceeded)", re.IGNORECAS
 def _is_infrastructure(parsed: OpencodeStream, stderr: str) -> bool:
     """A failure no retry clears and no arm caused. What the agent wrote is not looked at."""
     kind = parsed.error_type or ""
-    if parsed.error_status in (401, 403, 404) or kind == _NO_ROUTE:
+    if parsed.error_status in (401, 403, 404) or kind in (_NO_ROUTE, _NO_SERVER):
         return True
     if _AUTH_TYPE.search(kind) or _LIMIT_TYPE.search(kind):
         return True
@@ -754,13 +914,29 @@ class _Call:
     staged: StagedContext | None
 
     def problem(self) -> str | None:
-        """What stands against the next spawn, read from what the process would get."""
+        """Make the home anew for the next spawn, and say what still stands against it, read from
+        what the process would get."""
+        try:
+            self.home.rebuild(self.providers)
+        except OSError as exc:
+            return f"the private home could not be made anew for the next attempt: {exc}"
         outside = outside_configuration(self.workspace, self.env)
         if outside is not None:
             return _outside_refusal(outside)
         config = json.loads(self.env["OPENCODE_CONFIG_CONTENT"])
         problem = agent_config_problem(config, injects=self.staged is not None, staged=self.staged)
         return None if problem is None else _config_refusal(problem)
+
+
+# How long the executable has to give its version, and the line it gives it in.
+_VERSION_TIMEOUT_S = 60.0
+_VERSION_LINE = re.compile(r"opencode v(\S+)")
+
+
+def _not_started(binary: str, exc: OSError) -> str:
+    if isinstance(exc, FileNotFoundError):
+        return f"{_NOT_FOUND}: {binary}"
+    return f"{binary} could not be started: {exc}"
 
 
 class OpencodeCliRunner:
@@ -818,8 +994,9 @@ class OpencodeCliRunner:
                 raise OpencodeRefusal(refusal)
             binary = resolve_binary(self.binary)
             providers = load_providers(self.providers_file or os.environ.get(PROVIDERS_VAR))
-            if _provider_of(scenario.model) not in providers:
-                raise OpencodeRefusal(_undeclared(scenario, providers))
+            undeclared = _undeclared(scenario, providers)
+            if undeclared is not None:
+                raise OpencodeRefusal(undeclared)
             home = tempfile.mkdtemp(prefix="fathom_oc_")
             call = self._prepare(
                 PrivateHome(Path(home)), binary, providers, prompt, workspace, scenario
@@ -829,7 +1006,7 @@ class OpencodeCliRunner:
             return RunRecord(status=ExitStatus.INFRASTRUCTURE, result_text=str(exc))
         finally:
             if home is not None:
-                _remove_home(home)
+                _remove_tree(home)
 
     # -- internals ----------------------------------------------------------
 
@@ -842,7 +1019,7 @@ class OpencodeCliRunner:
         workspace: Path,
         scenario: ResolvedScenario,
     ) -> _Call:
-        home.create()
+        home.context_dir.mkdir()
         context_path, staged = self._stage_context(home)
         config = render_agent_config(
             allowed=self.allowed_tools,
@@ -880,7 +1057,39 @@ class OpencodeCliRunner:
         assert copy is not None  # noqa: S101 - stage_arm_files gives a path for a path
         return Path(copy), StagedContext(home=home.path, content=content)
 
+    def _version_problem(self, call: _Call) -> str | None:
+        """Why the executable is not a measured release, or ``None`` when it is.
+
+        Asked in the private home with the environment of the call, so that the answer is about
+        the program the call starts; bounded, and stopped with its whole tree, as a call is.
+        """
+        binary = call.argv[0]
+        accepted = f"opencode-cli arms run only on opencode {', '.join(MEASURED_VERSIONS)}"
+        try:
+            proc = self._spawn(
+                [binary, "--version"],
+                input="",
+                timeout=_VERSION_TIMEOUT_S,
+                env=call.env,
+                cwd=str(call.home.profile),
+            )
+        except subprocess.TimeoutExpired:
+            return f"{binary} did not give its version in {_VERSION_TIMEOUT_S:g}s; {accepted}"
+        except OSError as exc:
+            return _not_started(binary, exc)
+        said = (proc.stdout or "").strip()
+        answer = _VERSION_LINE.fullmatch(said)
+        if proc.returncode == 0 and answer is not None and answer[1] in MEASURED_VERSIONS:
+            return None
+        found = answer[1] if answer is not None else said or "none"
+        if proc.returncode != 0:
+            found = f"exit {proc.returncode}, {(proc.stderr or '').strip() or found}"
+        return f"{binary} gives the version {found[:200]}; {accepted}"
+
     def _run(self, call: _Call) -> RunRecord:
+        problem = call.problem() or self._version_problem(call)
+        if problem is not None:
+            raise OpencodeRefusal(problem)
         start = self._clock()
         streams: list[OpencodeStream] = []
 
@@ -890,11 +1099,10 @@ class OpencodeCliRunner:
             )
 
         for attempt in range(1, self.max_attempts + 1):
-            # Every time, not only the first: an attempt may have left a file behind.
+            # Every time, not only the first: what ran before may have left a file behind.
             problem = call.problem()
             if problem is not None:
                 return _record(ExitStatus.INFRASTRUCTURE, problem)
-            call.home.write_providers(call.providers)
             spawn_started_at = self._wall_clock()
             try:
                 proc = self._spawn(
@@ -911,12 +1119,8 @@ class OpencodeCliRunner:
                     f"[TIMEOUT after {call.timeout}s]",
                     duration_s=float(call.timeout),
                 )
-            except FileNotFoundError:
-                return _record(ExitStatus.INFRASTRUCTURE, f"{_NOT_FOUND}: {call.argv[0]}")
             except OSError as exc:
-                return _record(
-                    ExitStatus.INFRASTRUCTURE, f"{call.argv[0]} could not be started: {exc}"
-                )
+                return _record(ExitStatus.INFRASTRUCTURE, _not_started(call.argv[0], exc))
             stdout, stderr = proc.stdout or "", proc.stderr or ""
             _tee_stream(stdout, attempt, spawn_started_at)
             parsed = parse_opencode_stream(stdout)
