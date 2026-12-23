@@ -6,6 +6,85 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `fathom run`, `--dry-run` included, and `fathom verify-arming` refuse an arm whose
+  `adapter` is not a known one, with exit 1 and before anything is planned or spawned. The error
+  names the arm, the value and the known adapters. Until now nothing checked the value, so an arm
+  with a misspelt or empty `adapter` ran on the `claude` CLI under whatever name it carried. The
+  known values are `claude-cli` and `opencode-cli`; correct the arm file to use one. `adapter`
+  enters `config_hash`, so a corrected arm gets a new one and its earlier trials stop counting as done.
+- An arm's adapter is chosen from a registry, `adapters/registry.py`, which states what each
+  adapter can do: the scenario tables it honours, its per-spawn cap, whether it uses the Claude
+  login, and the arming and smoke probes it has. An arm that declares a table its adapter does not
+  support is refused in the same way, and so is one with a tool rule that is not a string, which
+  used to end in a traceback when the arm ran. The credential check and the run's carried credential are
+  skipped when no planned arm uses the Claude login; the plan's dollar ceiling leaves out the arms
+  of an adapter that enforces no per-spawn cap and names that adapter on a line of its own; and a
+  treatment arm whose adapter has no arming probe fails the arming check before any other arm is
+  probed. Only an adapter that uses the Claude login is handed the carried credential. Nothing
+  changes for `claude-cli` arms: their command lines, environment, plan output and `config_hash`
+  are the same.
+- The helpers in `adapters/claude_cli.py` that do not depend on the `claude` CLI moved to three
+  modules beside it: `isolation.py` (the environment a child process gets), `process.py` (the
+  subprocess boundary, process trees and temporary-directory removal) and `staging.py` (per-spawn
+  copies of an arm's files). Behaviour, messages and signatures are unchanged, and every moved
+  name is still importable from `claude_cli`.
+
+### Added
+
+- `fathom.adapters.opencode_stream.parse_opencode_stream` reads the event stream of
+  `opencode run --format json` into a summary: the last step's text, whether the call failed and
+  with which error type and status, the cost and token sums of its steps, and the completed tool
+  calls. It never raises. Recorded streams of opencode 2.2.5 under `tests/fixtures/opencode/` pin
+  the version.
+- An arm can run on opencode: `adapter = "opencode-cli"`, with models served from this machine
+  only. It runs on opencode 2.2.5, the release it was measured on; before a call's first prompt
+  the executable is asked for its version, and any other is refused. Set
+  `FATHOM_OPENCODE_PROVIDERS` to the path of a JSON file with the one key `providers`, holding
+  opencode's provider entries (`name`, `env`, `package`, `settings.baseURL`, `models` with `name`
+  and `cost`); every base URL must be on 127.0.0.1, localhost or ::1, `package` must be
+  `@opencode/ai/providers/openai-compatible`, and any other key is refused.
+  `FATHOM_OPENCODE_BINARY` names the executable, otherwise `opencode` on `PATH`; a batch file is
+  refused. An arm's `model` is `provider/model`, both declared in that file, its `effort` is sent
+  as a model variant (`default` sends none), and its tool lists take opencode's keys `read`,
+  `edit`, `websearch`, `webfetch`, `grep`, `glob` and `shell`, everything else being denied;
+  opencode still offers its `skill` tool. `[context]` and `[env]` are supported, except that
+  `[env]` may not set the variables that configure opencode or name its home; `[plugins]`,
+  `[settings]` and tool specifiers are refused. Each call gets a private home that is removed
+  afterwards and, but for opencode's database, made anew before each attempt. The agent gets an
+  allow list of the host's variables, not the host's environment: the system's own, `PATH`, the
+  temporary folders, the locale, the proxy variables with this machine added to `NO_PROXY` (which
+  `[env]` may not set), and the ones a provider names in `env`; an arm that needs another declares
+  it in `[env]`. A run is refused while opencode configuration (`opencode.json`, `opencode.jsonc`,
+  `.opencode`, `.agents`) lies in the workspace, in a folder above it or in the machine's own
+  opencode folder. A model server that does not answer is an infrastructure error. No per-spawn
+  cap is enforced, and `cost_source` is `configured` when opencode priced the tokens from the
+  prices in the providers file. An arm with a `[context]` cannot be proven armed yet, so it needs
+  `--skip-arming-check`.
+- What an opencode run consumed is read from the database in its private home, once its last process
+  has ended: tokens and cost summed over every session of the call, those of earlier attempts, child
+  sessions and forks included, and the turns, `model_id`, `models_seen` and `cli_version` of the
+  run row. The database is opened read-only by one function that runs a fixed list of statements,
+  and a link or a second name of a file elsewhere in its place is not opened. The row's `usage` has
+  three keys of its own: `reasoning_tokens`, `usage_source` (`store` or `stream`) and `sessions`.
+  When the database cannot be read, has another shape or lacks a session that an attempt's event
+  stream names, the numbers are the stream's, `usage_source` is `stream`, and a warning says why.
+  When neither gave a number, `usage` is empty.
+  An arm can write to that database, so its texts are not passed on: a version other than the one
+  the executable gave, or a model the providers file does not declare, is another shape too.
+- The `cost_source` of an opencode run is `none`, an unknown cost that the reports show as a floor,
+  when what was read is known to be only part of what the run consumed: nothing could be read; the
+  database holds less than an attempt's event stream; the event stream was used and an attempt or a
+  step of it has no cost; a session has tokens and no cost beside one that has a cost; the database
+  has a negative number and none above 0; or a process was stopped, by its time limit or from
+  outside, before its event stream showed the end of its run, whatever its finished steps cost. The
+  numbers read stay in the row, and a warning says which it was.
+- A negative token count or cost from opencode counts as 0 and is named in the run row's
+  `usage.anomalies`, a key present only then. The scorecard lists such runs with their arm, task and
+  repeat under "Usage Anomalies", with the side the run's numbers come from, and
+  `fathom report --per-trial` names them below its table. A report without one is unchanged.
+
 ## [0.14.0] - 2026-12-07
 
 A minor release: `fathom smoke` and the acceptance harness gain a `--max-run-usd` option, and an added

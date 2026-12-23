@@ -183,7 +183,8 @@ taskbank → scenario (resolve + config_hash) → Runner (claude-cli adapter) �
   resolved configuration is hashed into `config_hash`, which makes runs resumable and keeps
   changed arms from mixing with old results.
 - Each **trial** spawns a headless `claude` CLI in a fresh workspace, with a temporary config
-  directory holding only the credential and default-deny permissions. The agent, and the gate
+  directory holding only the credential and default-deny permissions; an arm whose adapter is
+  `opencode-cli` spawns `opencode` instead, in a private home of its own. The agent, and the gate
   commands a gated arm runs, get no `FATHOM_*` variable, not the directory fathom was started
   in (`PWD`, `OLDPWD`), and no variable whose value names the data root, so their environment
   does not tell them the arm or where the data root is. The files an arm injects or mounts
