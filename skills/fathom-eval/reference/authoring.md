@@ -582,8 +582,9 @@ the bank, so it belongs just before paid runs rather than in the authoring loop.
 - **Plan first, and read the arm names.** `--dry-run` prints the data root, the arm names
   (each with a config_hash prefix to distinguish forks: arms that differ show different
   prefixes; arms that pool show the same one), the number of trials still to buy (and how
-  many are already done), and a ceiling of `trials × the per-spawn cap`. It spawns nothing and takes no lock. The ceiling is
-  a worst case, not an estimate. When the bank's ledger already holds completed trials, an
+  many are already done), and a ceiling of `trials × the per-spawn cap`. Trials of an adapter that
+  enforces no cap (`opencode-cli`) are left out of the ceiling, and the plan says how many. It
+  spawns nothing and takes no lock. The ceiling is a worst case, not an estimate. When the bank's ledger already holds completed trials, an
   `expected:` line follows the `planned:` line with the estimate: the median cost per
   trial for each planned strategy (per strategy and model once a model has 5 trials), its
   trial count, and the planned trials priced at that median. Trials with no run rows, with

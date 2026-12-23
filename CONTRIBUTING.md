@@ -76,7 +76,15 @@ first, which removes the variable for the rest of the session.
   run lock or the spawn environment: the unit suite stubs every spawn and cannot see those
   regressions. It reads no data root, so it runs the same at the engine root and in a data
   root. The engine-boundary check was retired in 0.13.0 with the series strategy, and
-  `--no-engine-boundary` is retired too: accepted and ignored for one release.
+  `--no-engine-boundary` is retired too: accepted and ignored for one release. It covers the
+  `claude-cli` adapter only.
+- `tests/test_opencode_stub.py` is the live check of the `opencode-cli` adapter. It runs
+  `fathom run` with the real opencode against a scripted model server on this machine, spends
+  nothing, and takes a few minutes. It is skipped, in CI too, unless
+  `FATHOM_TEST_OPENCODE_BINARY` names an opencode 2.2.5 executable and `FATHOM_TEST_STUB_ROOT` the
+  folder of the model server's module. Run it whenever a change touches that adapter, with
+  `TMPDIR`, `TEMP` and `TMP` naming one folder kept for it, and with `-rs`: a skipped run proves
+  nothing.
 - `fathom verify-arming` is not a gate here. It proves a data root's own treatment arms on
   real spawns, costs money, and the engine has no arms.
 

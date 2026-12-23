@@ -89,6 +89,13 @@ versions are not part of this repository's history. Tags start at 0.8.0.
   `usage.anomalies`, a key present only then. The scorecard lists such runs with their arm, task and
   repeat under "Usage Anomalies", with the side the run's numbers come from, and
   `fathom report --per-trial` names them below its table. A report without one is unchanged.
+- `docs/adapters/opencode.md` says what an arm on opencode gets, what is refused, and what it does not
+  do that a Claude arm does; ADR-0010 records the adapter registry, the rule on providers and the
+  isolation of each adapter, and amends ADR-0001 and ADR-0004; the ledger contract gains the run rows
+  of opencode arms. The skill and the authoring guide say that the plan's ceiling leaves out arms
+  without a per-spawn cap.
+- `tests/test_opencode_stub.py` runs `fathom run` with the real opencode against a scripted model
+  server. It is skipped unless `FATHOM_TEST_OPENCODE_BINARY` and `FATHOM_TEST_STUB_ROOT` are set.
 
 ## [0.14.0] - 2026-12-07
 

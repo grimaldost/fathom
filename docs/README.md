@@ -37,6 +37,9 @@ installed plugin: what it measures, its cost and safety rails, and how to read i
 [`backlog.md`](backlog.md) lists open improvements to the engine by area, with the items
 declined and the ids already closed.
 
+[`adapters/opencode.md`](adapters/opencode.md) says what an arm on opencode gets, what is refused, and
+what it does not do that a Claude arm does. Read it before comparing the two.
+
 [`ledger-contract.md`](ledger-contract.md) is the reference for the append-only JSONL ledger
 row format: every record kind (trial, run, grading, void), every field, the resume key, the
 pass rule, and void semantics.
@@ -56,6 +59,7 @@ One decision per file. An accepted ADR is never edited, only superseded.
 | [0007](adr/0007-model-tier-calibration.md) | Design of the model-tier calibration study (hard-criteria fraction, tier rule). |
 | [0008](adr/0008-oracle-quality-crossing.md) | Oracle quality as a third calibration factor, crossed with model tier (proposed). |
 | [0009](adr/0009-per-trial-tier-decision-statistic.md) | The per-trial statistic used to separate model tiers. |
+| [0010](adr/0010-opencode-runner-adapter.md) | A second adapter, `opencode-cli`, chosen by a registry and held to model servers on this machine; amends 0001 and 0004. |
 
 [`adr/adr-template.md`](adr/adr-template.md) is the blank template for a new decision.
 

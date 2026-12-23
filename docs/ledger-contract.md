@@ -39,9 +39,9 @@ errored, and the verifier's results if scoring succeeded.
 - `tool_git_sha` (str): The SHA of the tool's repository at run time (e.g., the arm's tool
   repo). Provenance only; not part of the resume key or config_hash. Empty on rows written from
   0.13.0; it was set only by the retired `source = "repo"` arms.
-- `cli_version` (str): The version of the Claude Code CLI the run spawned, as its init event
-  reports it. Empty when the stream reports none, and for rows written before 0.13.0 by the
-  retired strategy that drove an engine. Provenance only; not part of the resume key or
+- `cli_version` (str): The version of the harness CLI the run spawned: Claude Code's as its init
+  event reports it, opencode's as the executable gave it. Empty when that is not known, and for
+  rows written before 0.13.0 by the retired strategy that drove an engine. Provenance only; not part of the resume key or
   config_hash.
 - `pin_level` (str): The pin strength: `"strong"` (single explicit model). `"series"` appears
   only on rows written before 0.13.0, by the retired strategy whose engine chose a model per
@@ -106,17 +106,19 @@ orders them exactly as they arrived, and reports join them to their trial by `co
 - `repeat` (int): Repeat count (matches the trial's repeat).
 - `usage` (dict): Token usage reported by the provider, with keys like `input_tokens`,
   `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` (if the model
-  supports prompt caching). Empty dict `{}` when unavailable.
-- `turns` (int): Number of conversation turns (messages exchanged with the model).
+  supports prompt caching). Empty dict `{}` when unavailable. A row of an opencode arm has keys
+  of its own ("Run rows of opencode arms", below).
+- `turns` (int): Number of conversation turns (messages exchanged with the model). On opencode, the
+  model steps of the last attempt.
 - `duration` (float): Wall-clock seconds elapsed from spawn to completion.
 - `exit_code` (int): The process exit code (0 for success, non-zero for failure or abort).
 - `dataset_version` (str): The dataset version (same as the trial's).
 - `config_hash` (str): The configuration hash (same as the trial's; used to join run to trial).
 - `tool_git_sha` (str): The tool repository SHA at run time. Provenance only. Empty on rows written from 0.13.0;
   it was set only by the retired `source = "repo"` arms.
-- `cli_version` (str): The version of the Claude Code CLI the run spawned, as its init event
-  reports it. Empty when the stream reports none, and for rows written before 0.13.0 by the
-  retired strategy that drove an engine. Provenance only.
+- `cli_version` (str): The version of the harness CLI the run spawned: Claude Code's as its init
+  event reports it, opencode's as the executable gave it. Empty when that is not known, and for
+  rows written before 0.13.0 by the retired strategy that drove an engine. Provenance only.
 - `pin_level` (str): The pin strength (`"strong"`; `"series"` only on rows written before
   0.13.0). Provenance only.
 - `scenario` (str): The arm name (additive field; defaults to empty on legacy rows from
@@ -127,11 +129,13 @@ orders them exactly as they arrived, and reports join them to their trial by `co
   (a gap in the provider's reporting) or with no `cost_usd_est` key (a legacy row) has an
   unknown cost, not a cost of 0: reports sum the known costs only, state on how many of
   the runs a cost was recorded, and mark such a sum as a floor.
-- `cost_source` (str): `"reported"` (the provider gave a USD value) or `"none"` (provider
-  gave no cost; this run's cost is unknown). Additive; defaults to `"reported"`.
-  Disambiguates measured cost from estimates or gaps.
+- `cost_source` (str): `"reported"` (the provider gave a USD value), `"configured"` (opencode
+  multiplied the tokens by the prices the operator declared; not a bill) or `"none"` (this run's
+  cost is unknown, or known only in part). Additive; defaults to `"reported"`.
+  Disambiguates measured cost from estimates or gaps. A reader that treats only `"none"` as
+  unknown reads `"configured"` as a known cost.
 - `model_id` (str): The exact model id the CLI reported (the strong pin; the model actually
-  used, not a policy or tier name). Additive; defaults to empty on legacy rows.
+  used, not a policy or tier name); on opencode, `provider/model` without the variant. Additive; defaults to empty on legacy rows.
   Provenance only; not part of config_hash.
 - `models_seen` (list of str): Each distinct `model` value the spawn's output named, in the
   order first seen: the init event's, each assistant message's (a subagent's included) and
@@ -147,6 +151,54 @@ orders them exactly as they arrived, and reports join them to their trial by `co
 
 - `engine_version` (str): The installed fathom version. Invisible to readers.
 - `written_at` (str): ISO-8601 UTC write time. Invisible to readers.
+
+#### Run rows of opencode arms
+
+The fields are the ones above; no field is added for them. What the values mean:
+
+| Field | Value | Empty or 0 |
+|---|---|---|
+| `usage.input_tokens` | input tokens, the cached part left out | 0 |
+| `usage.output_tokens` | output tokens, reasoning left out | 0 |
+| `usage.cache_read_input_tokens` | tokens read from the cache | 0 |
+| `usage.cache_creation_input_tokens` | tokens written to the cache | 0 |
+| `usage.reasoning_tokens` | reasoning tokens; only on these rows | 0 |
+| `usage.usage_source` | `"store"` (opencode's database) or `"stream"` (its event stream); only on these rows | absent only when `usage` holds no number |
+| `usage.sessions` | how many sessions were summed; only on these rows | absent with `"stream"` |
+| `usage.anomalies` | a list of short texts, each naming a token count or cost that was negative and counted as 0, and whether the store or the stream gave it; only on these rows | absent when there is none |
+| `turns` | assistant messages of the last attempt's main session; without the store, the steps started in its stream | 0 |
+| `cli_version` | the version the executable gave | `""` when the store was not read, or has no main session of the last attempt |
+| `model_id` | the model of that session's last step | `""` likewise |
+| `models_seen` | each model of any session, in the order first seen | `[]` when the store was not read |
+| `cost_usd_est` | the sum of the sessions' costs, or of the stream's | 0.0 |
+
+- **Every session is summed**: those of each attempt of the call, child sessions, and forks (a
+  fork's totals cover only what it consumed itself). A fork or a child never gives `turns`,
+  `model_id` or `cli_version`.
+- **`usage` is `{}`** when neither the store nor the stream gave a number, also for a process that
+  ran. It says that nobody read a number, not that nothing was consumed; `cost_source` is then
+  `"none"`. A call that was refused before any model call also has `{}`, with `"reported"` and a
+  cost of 0, since it consumed nothing.
+- **The store is not used** when it cannot be read, has another form than 2.2.5's, lacks a session
+  that an attempt's stream names, or holds a version other than the executable's or a model the
+  providers file does not declare. The stream's numbers stand instead, and a warning says why.
+- **No text of the store is passed on.** Each value is a number within bounds, a word of a closed
+  list, or a text equal to one fathom already had.
+
+`cost_source` on these rows:
+
+| Value | When |
+|---|---|
+| `"configured"` | the cost is above 0 and nothing says that it is only a part |
+| `"reported"` | the store was read and gave no tokens and no cost, or no model call was made |
+| `"none"` | there are tokens and no cost (no price declared), or the cost is known only in part |
+
+The cost is known only in part, with a warning that says which, when: a process was stopped, by its
+time limit or from outside, before its stream showed the end of its run, whether the store was read
+or not; the store holds fewer tokens or less cost than an attempt's stream; a session of the store
+has tokens and no cost beside one that has a cost; the store gives a negative number and none above
+0; or the store was not read and an attempt or a step in the stream has no cost, or the stream gave no
+tokens. The numbers that were read stay in the row.
 
 ### Grading (`kind: "grading"`)
 
@@ -165,9 +217,9 @@ when multiple arms compete.
 - `config_hash_b` (str): The second configuration (the tested arm).
 - `tool_git_sha` (str): The tool repository SHA. Empty on rows written from 0.13.0; it was set
   only by the retired `source = "repo"` arms.
-- `cli_version` (str): The version of the Claude Code CLI the run spawned, as its init event
-  reports it. Empty when the stream reports none, and for rows written before 0.13.0 by the
-  retired strategy that drove an engine.
+- `cli_version` (str): The version of the harness CLI the run spawned: Claude Code's as its init
+  event reports it, opencode's as the executable gave it. Empty when that is not known, and for
+  rows written before 0.13.0 by the retired strategy that drove an engine.
 - `judge_config_hash` (str): The SHA256 hash of the judge's configuration. Provenance only.
 - `judge_model` (str): The model the judge used (e.g., `"claude-sonnet-5-5"`). Provenance only.
 - `pin_level` (str): The pin strength (`"strong"`; `"series"` only on rows written before

@@ -244,10 +244,15 @@ renaming `--no-engine-boundary`, is moot: FATH-B36 retired the check group, and 
 accepted and ignored.
 
 **FATH-B26 — A second runner adapter would make the vendor-neutrality claim true.** *(L)*
-The `Runner` protocol is in place, but `claude-cli` is the only adapter, so the claim that the
-framework is not coupled to the subscription CLI (ADR-0001) is a design intent that nothing
-exercises. State it as "designed for, not yet exercised" now (S), and build a second adapter for
-another agent CLI when a question needs a non-Claude arm.
+**Built for opencode (Unreleased), against model servers on this machine only.**
+The `Runner` protocol was in place with `claude-cli` as its only adapter, so the claim that the
+framework is not coupled to the subscription CLI (ADR-0001) was a design intent that nothing
+exercised. Now an arm may name `opencode-cli` (ADR-0010), and `docs/adapters/opencode.md` lists what
+such an arm does not do. Left open, in the order they are needed for a real provider: a step and cost
+cap in fathom's own process, since opencode takes none; a smoke gate for opencode, and a provider key
+kept out of gate commands, which see the host's variables today; then the choice of a provider, which
+lifts the rule. Apart from those: `[plugins]` arms, and subagents, which wait for a way to
+restrict a child session and to read what it consumed.
 
 **FATH-B81 — ADR-0008 has stayed Proposed with nothing built on it.** *(S)*
 ADR-0008 adds oracle quality as a third calibration factor crossed against model tier, and states
