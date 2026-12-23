@@ -41,7 +41,8 @@ class AdapterSpec:
 
     name: str
     # (scenario, *, max_budget_usd, credential_store) -> Runner. max_budget_usd is the
-    # per-spawn cap asked for, None for the adapter's own default.
+    # per-spawn cap asked for, None for the adapter's own default; credential_store is the
+    # run's carried Claude login, None unless needs_claude_seat.
     make_runner: Callable[..., Runner]
     # The names from SCENARIO_TABLES the adapter honours.
     supports: frozenset[str]
@@ -55,8 +56,9 @@ class AdapterSpec:
     # (this adapter's arms) -> the problems that stop the run, one sentence each; none lets
     # it go on. Called before planning, never in a dry run. None: nothing to check here.
     preflight: Callable[[Sequence[ResolvedScenario]], Sequence[str]] | None = None
-    # (*, credential_store) -> ArmingProbe. None: no arm of this adapter can be proven
-    # armed, so one that declares a treatment fails the arming check.
+    # (*, credential_store) -> ArmingProbe, with the same rule for credential_store. None:
+    # no arm of this adapter can be proven armed, so one that declares a treatment fails the
+    # arming check before any other arm is probed.
     make_arming_probe: Callable[..., ArmingProbe] | None = None
     # () -> SmokeProbes. None: the smoke gate does not cover this adapter.
     make_smoke_probes: Callable[..., SmokeProbes] | None = None
@@ -99,15 +101,21 @@ def adapter_for(scenario: ResolvedScenario) -> AdapterSpec:
     return ADAPTERS[scenario.adapter]
 
 
+def _tool_rules(scenario: ResolvedScenario) -> tuple[object, ...]:
+    # As the arm file wrote them: a TOML list may hold values that are not strings.
+    return (*scenario.tools.allowed, *scenario.tools.disallowed)
+
+
 def declared_tables(scenario: ResolvedScenario) -> tuple[str, ...]:
     """The names from :data:`SCENARIO_TABLES` that *scenario* declares, in that order."""
-    tools = scenario.tools
     present = {
         "context": bool(scenario.context.inject),
         "plugins": bool(scenario.plugins.mount),
         "settings": bool(scenario.settings.inject),
         "env": bool(scenario.env.vars),
-        "tool_specifiers": any("(" in rule for rule in (*tools.allowed, *tools.disallowed)),
+        "tool_specifiers": any(
+            isinstance(rule, str) and "(" in rule for rule in _tool_rules(scenario)
+        ),
     }
     return tuple(table for table in SCENARIO_TABLES if present[table])
 
@@ -118,6 +126,12 @@ def refusal(scenario: ResolvedScenario) -> str | None:
         return (
             f"scenario '{scenario.name}' has unknown adapter {scenario.adapter!r}; "
             f"known: {', '.join(sorted(ADAPTERS))}"
+        )
+    not_strings = [repr(rule) for rule in _tool_rules(scenario) if not isinstance(rule, str)]
+    if not_strings:
+        return (
+            f"scenario '{scenario.name}' has a tool rule that is not a string in [tools]: "
+            f"{', '.join(not_strings)}"
         )
     supports = ADAPTERS[scenario.adapter].supports
     unsupported = [table for table in declared_tables(scenario) if table not in supports]

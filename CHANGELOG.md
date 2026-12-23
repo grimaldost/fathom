@@ -17,10 +17,12 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 - An arm's adapter is chosen from a registry, `adapters/registry.py`, which states what each
   adapter can do: the scenario tables it honours, its per-spawn cap, whether it uses the Claude
   login, and the arming and smoke probes it has. An arm that declares a table its adapter does not
-  support is refused in the same way. The credential check and the run's carried credential are
+  support is refused in the same way, and so is one with a tool rule that is not a string, which
+  used to end in a traceback once it was spawned. The credential check and the run's carried credential are
   skipped when no planned arm uses the Claude login; the plan's dollar ceiling leaves out the arms
   of an adapter that enforces no per-spawn cap and names that adapter on a line of its own; and a
-  treatment arm whose adapter has no arming probe fails the arming check without a spawn. Nothing
+  treatment arm whose adapter has no arming probe fails the arming check before any other arm is
+  probed. Only an adapter that uses the Claude login is handed the carried credential. Nothing
   changes for `claude-cli` arms: their command lines, environment, plan output and `config_hash`
   are the same.
 - The helpers in `adapters/claude_cli.py` that do not depend on the `claude` CLI moved to three
