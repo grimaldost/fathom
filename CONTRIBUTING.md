@@ -82,7 +82,7 @@ first, which removes the variable for the rest of the session.
   `fathom run` with the real opencode against a scripted model server on this machine, spends
   nothing, and takes a few minutes. It is skipped, in CI too, unless
   `FATHOM_TEST_OPENCODE_BINARY` names an opencode 2.2.5 executable and `FATHOM_TEST_STUB_ROOT` the
-  folder of the model server's module. Run it whenever a change touches that adapter, with
+  folder that holds the package `probes`, whose module `probes.stub_model` is the model server. Run it whenever a change touches that adapter, with
   `TMPDIR`, `TEMP` and `TMP` naming one folder kept for it, and with `-rs`: a skipped run proves
   nothing.
 - `fathom verify-arming` is not a gate here. It proves a data root's own treatment arms on

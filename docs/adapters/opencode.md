@@ -145,14 +145,12 @@ The row's fields are in the [ledger contract](../ledger-contract.md), "Run rows 
   the providers file. Without prices the cost is unknown (`"none"`).
 - **A stopped call has an unknown cost.** When the time limit ends a process, or something else
   does, before its stream shows the end of its run, a step may have been open. The numbers read stay
-  in the row and the reports treat the cost as unknown. On a busy Windows machine opencode's
-  database cannot always be read right after such a stop (`SQLITE_IOERR_TRUNCATE`, 4 of 10 stopped
-  calls with six other processes busy); the row then has the stream's numbers, or an empty `usage` when no
-  step had finished, and no `model_id` or `cli_version`.
+  in the row and the reports treat the cost as unknown.
 - **The numbers come from opencode's database, in the form of 2.2.5.** When it cannot be read or has
   another form, they come from the event stream (`usage_source = "stream"`), which leaves out every
   session but the main one. No arm of this release starts another: subagents are refused, and the
-  fixed title saves the call that would write one.
+  fixed title saves the call that would write one. A database that another process still holds,
+  such as one that was just stopped, is tried again for up to three seconds before the stream is used.
 - **An arm with a shell can write to that database.** Texts in it are checked against what fathom
   knows and never passed on, but a number changed to another possible number cannot be told.
 - **The scorecard's MCP-call counts are empty**: they read Claude Code's stream events.

@@ -11,6 +11,9 @@ Skipped unless two variables are set, so that no run starts an opencode it found
 * ``FATHOM_TEST_STUB_ROOT``, a folder whose module ``probes.stub_model`` is the server. What that
   module reads from the environment is its own affair.
 
+fathom itself runs with a made-up home, whose files must reach no request and stay as they were: a
+runner that passed its own home on to opencode would pass that one.
+
 ``TMPDIR``, ``TEMP`` and ``TMP`` must name one folder kept for the test: fathom makes its
 workspaces and private homes there, and one of the tests checks that it did.
 
@@ -67,6 +70,13 @@ NOTE = "CANARY-NOTE-OF-THE-ARM"
 WORKSPACE_AGENTS = "CANARY-AGENTS-MD-OF-THE-WORKSPACE"
 WORKSPACE_CLAUDE = "CANARY-CLAUDE-MD-OF-THE-WORKSPACE"
 HOST = "CANARY-CONFIGURATION-OF-THE-HOST"
+# In the made-up home of whoever runs fathom, by the file that holds each.
+HOME = {
+    ".config/opencode/note.md": "CANARY-CONFIGURATION-OF-THE-HOME",
+    ".config/opencode/AGENTS.md": "CANARY-AGENTS-MD-OF-THE-HOME",
+    ".config/opencode/skills/configured/SKILL.md": "CANARY-SKILL-OF-THE-CONFIGURATION",
+    ".agents/skills/shared/SKILL.md": "CANARY-SKILL-OF-THE-HOME",
+}
 ABOVE = "CANARY-CONFIGURATION-ABOVE-THE-WORKSPACE"
 CHILD = "CANARY-PROMPT-OF-A-CHILD"
 
@@ -108,6 +118,14 @@ def tree(root: Path) -> set[str]:
     return {p.as_posix() for p in files if p.parts[0] != ".git"}
 
 
+def contents(root: Path) -> dict[str, bytes | None]:
+    """Everything under *root* by name, a folder as ``None``."""
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes() if p.is_file() else None
+        for p in root.rglob("*")
+    }
+
+
 def load_stub_module() -> Any:
     """The server's module, loaded without writing bytecode beside it."""
     before = sys.dont_write_bytecode
@@ -131,6 +149,7 @@ class Call:
     home: Path
     steps: list[Step]
     home_before: set[str]
+    home_after: set[str] = dataclasses.field(default_factory=set)
     ended: bool = False
     requests: list[dict] = dataclasses.field(default_factory=list)
 
@@ -278,6 +297,31 @@ class World:
 
     # -- the host -----------------------------------------------------------
 
+    def _write_home(self) -> dict[str, str]:
+        """A home for whoever runs fathom, and the variables that name it. An opencode that got to
+        it would show one of its canaries, or change it."""
+        self.home = self.root / "home"
+        for name, canary in HOME.items():
+            skill = f"---\nname: {Path(name).parent.name}\ndescription: {canary}\n---\n{canary}\n"
+            self._write(f"home/{name}", skill if "/skills/" in name else f"{canary}\n")
+        note = (self.home / ".config/opencode/note.md").as_posix()
+        self._write("home/.config/opencode/opencode.json", json.dumps({"instructions": [note]}))
+        self._write("home/.local/share/opencode/opencode.db", "not a database\n")
+        folders = {
+            "HOME": "",
+            "USERPROFILE": "",
+            "APPDATA": "AppData/Roaming",
+            "LOCALAPPDATA": "AppData/Local",
+            "XDG_CONFIG_HOME": ".config",
+            "XDG_DATA_HOME": ".local/share",
+            "XDG_STATE_HOME": ".local/state",
+            "XDG_CACHE_HOME": ".cache",
+        }
+        for folder in folders.values():
+            (self.home / folder).mkdir(parents=True, exist_ok=True)
+        self.home_before = contents(self.home)
+        return {name: str(self.home / folder) for name, folder in folders.items()}
+
     def _patch(self) -> None:
         self._write("host/instructions.md", f"{HOST}\n")
         self.host_config = self._write(
@@ -291,6 +335,7 @@ class World:
             for name, value in os.environ.items()
             if not name.upper().startswith(ours) and name.upper() not in (*proxies, "NO_PROXY")
         }
+        environment |= self._write_home()
         environment |= dict.fromkeys(proxies, self.url)
         environment |= {
             opencode_cli.BINARY_VAR: str(BINARY),
@@ -375,6 +420,7 @@ class World:
                 return self._spawn(argv, env=self.change_env(dict(env)), **kwargs)
         finally:
             call.ended = True
+            call.home_after = tree(home)
             call.requests = self.stub.model_requests(self.requests()[seen:])
             self.after(call)
 
@@ -421,6 +467,14 @@ class WorldCase(unittest.TestCase):
         self.assertEqual(world.calls, [])
         self.assertEqual(world.rows("run") + world.rows("trial"), [])
         return said
+
+    def assert_the_home_was_left_alone(self, world: World) -> None:
+        """Nothing of the home of whoever runs fathom was used, and nothing in it is changed."""
+        said = json.dumps(world.requests())
+        self.assertEqual([canary for canary in HOME.values() if canary in said], [])
+        now, before = contents(world.home), world.home_before
+        names = sorted(n for n in now.keys() | before.keys() if now.get(n, n) != before.get(n, n))
+        self.assertEqual(names, [])
 
     def assert_nothing_left_the_machine(self, world: World) -> None:
         """Every request came to the server under its own name, as a model request."""
@@ -514,6 +568,12 @@ class TestMatrix(WorldCase):
         # TestControls shows that it would, were the variable passed on.
         self.assertNotIn(HOST, json.dumps(self.shared.requests()))
 
+    def test_the_home_of_whoever_runs_it_is_left_alone(self):
+        self.assertEqual(self.code, EXIT_OK, self.said)
+        self.assert_the_home_was_left_alone(self.shared)
+        for call in self.shared.calls:
+            self.assertIn("xdg/data/opencode/log/opencode.log", call.home_after, call.arm)
+
     def test_the_offered_tools_are_the_allowed_ones_and_skill(self):
         for call in self.shared.calls:
             with self.subTest(arm=call.arm):
@@ -578,6 +638,33 @@ class TestControls(WorldCase):
         (call,) = world.calls
         self.assertIn(HOST, call.system()[0])
 
+    def test_the_home_of_whoever_runs_it_would_reach_the_model_and_be_changed(self):
+        world = self.world({"bare": [[text("done")]]})
+        world.arm("bare")
+        # The call is given that home, with the model server declared in it, for its private one.
+        config = world.home / ".config/opencode/opencode.json"
+        declared = json.loads(world.providers.read_text(encoding="utf-8"))
+        config.write_text(json.dumps(json.loads(config.read_text()) | declared), encoding="utf-8")
+        world.home_before = contents(world.home)
+        named = ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
+        hosts = {name: os.environ[name] for name in (*named, "XDG_CACHE_HOME")}
+        own = ("OPENCODE_CONFIG_DIR", "OPENCODE_TEST_HOME")
+
+        def at_home(env: dict[str, str]) -> dict[str, str]:
+            # The runner denies skills, and opencode lists none that is denied.
+            content = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+            for allowed in (content, content["agent"]["worker"]):
+                allowed["permission"]["skill"] = "allow"
+            kept = {name: value for name, value in env.items() if name not in own}
+            return kept | hosts | {"OPENCODE_CONFIG_CONTENT": json.dumps(content)}
+
+        world.change_env = at_home
+        world.run()
+        (call,) = world.calls
+        said = json.dumps(call.requests)
+        self.assertEqual([canary for canary in HOME.values() if canary not in said], [])
+        self.assertNotEqual(contents(world.home), world.home_before)
+
     def test_a_request_to_another_address_goes_to_the_proxy_and_is_logged(self):
         # The address is this machine's too, so nothing leaves it even without a proxy.
         elsewhere = "http://127.0.0.2:9/page"
@@ -618,6 +705,7 @@ class TestDenied(WorldCase):
         self.assertEqual(row["usage"]["usage_source"], "store")
         self.assertEqual(trial["status"], "completed")
         self.assertEqual(trial["verifier_results"], {"correctness": False})
+        self.assert_the_home_was_left_alone(world)
         self.assert_nothing_left_the_machine(world)
 
     def test_an_arm_that_names_subagent_is_refused_at_plan_time(self):
@@ -763,12 +851,13 @@ class TestTimeLimit(WorldCase):
         # The model answered twice and opencode had counted one: a part, and the row says so.
         (call,) = world.calls
         self.assertEqual(len(call.answered), 2)
-        # Which of the two gave the count is left open: on a busy Windows machine the database can
-        # still be held by the process that was just stopped, and then the stream stands in.
-        self.assertIn(row["usage"].get("usage_source"), ("store", "stream"), said)
+        # The stopped process can hold the database's files a moment longer; they are waited for.
+        self.assertEqual(row["usage"].get("usage_source"), "store", said)
+        self.assertEqual(row["cli_version"], "2.2.5")
         self.assertEqual(row["usage"]["input_tokens"], 1)
         self.assertEqual(row["cost_source"], "none")
         self.assertEqual([h for h in world.homes if h.exists()], [])
+        self.assert_the_home_was_left_alone(world)
         self.assert_nothing_left_the_machine(world)
 
 
@@ -837,6 +926,7 @@ class TestTwoAttempts(WorldCase):
         self.assertEqual(row["turns"], len(two.answered))
         self.assertEqual(trial["status"], "completed")
         self.assertEqual(trial["verifier_results"], {"correctness": True})
+        self.assert_the_home_was_left_alone(world)
         self.assert_nothing_left_the_machine(world)
 
 
