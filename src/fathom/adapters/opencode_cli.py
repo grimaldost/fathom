@@ -250,9 +250,9 @@ def _config_refusal(problem: str) -> str:
 
 # Variables an arm's [env] may not set: each would undo the isolation the runner gives every
 # arm. opencode takes its configuration, permissions and home from them, and its working folder
-# from PWD when that is set.
+# from PWD when that is set; NO_PROXY keeps its requests to this machine off a host proxy.
 _RESERVED_PREFIXES = ("OPENCODE_", "XDG_")
-_RESERVED_NAMES = frozenset({"HOME", "USERPROFILE", "PWD"})
+_RESERVED_NAMES = frozenset({"HOME", "USERPROFILE", "PWD", "NO_PROXY"})
 
 
 def _provider_of(model: str) -> str:
@@ -494,6 +494,26 @@ def _inherited_env(provider_variables: Iterable[str]) -> dict[str, str]:
     return env
 
 
+# The hosts a provider's base URL may name, as a proxy exception list writes them.
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def _except_loopback(env: Mapping[str, str], *, one_name: bool = os.name == "nt") -> dict[str, str]:
+    """*env* with this machine added to the host's proxy exceptions, in every spelling of them.
+
+    The host's proxy variables are inherited, and without the exception a proxy could carry a
+    request, prompt included, off the machine. opencode 2.2.5 left loopback hosts out of the
+    proxy with or without it; the exception does not leave that to opencode. The host's own
+    entries stay, from ``NO_PROXY`` and ``no_proxy`` alike. Programs differ in which of the two
+    they read, so both get the one list, except where they are one variable (*one_name*: Windows).
+    """
+    lists = [value for name, value in env.items() if name.upper() == "NO_PROXY"]
+    entries = [entry.strip() for value in lists for entry in value.split(",")]
+    exceptions = ",".join(dict.fromkeys(e for e in (*entries, *_LOOPBACK_HOSTS) if e))
+    out = {name: value for name, value in env.items() if name.upper() != "NO_PROXY"}
+    return out | dict.fromkeys(("NO_PROXY",) if one_name else ("NO_PROXY", "no_proxy"), exceptions)
+
+
 def make_opencode_env(
     home: PrivateHome, *, config: Mapping[str, Any], provider_variables: Iterable[str]
 ) -> dict[str, str]:
@@ -507,7 +527,7 @@ def make_opencode_env(
         "OPENCODE_CONFIG_CONTENT": json.dumps(config),
     }
     env = {k: v for k, v in _inherited_env(provider_variables).items() if k.upper() not in own}
-    return env | own
+    return _except_loopback(env) | own
 
 
 # ---------------------------------------------------------------------------
