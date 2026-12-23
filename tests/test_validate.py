@@ -11,6 +11,7 @@ Stdlib-only: ``python tests/test_validate.py`` runs without uv.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -21,6 +22,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+
+from held_child import HeldChild, first_wait_ends
 
 from fathom import validate
 from fathom.grading.verifier import VerifierResult
@@ -627,27 +630,20 @@ class GateEnvironmentTests(unittest.TestCase):
 
 class GateTimeoutTests(unittest.TestCase):
     def test_a_gate_that_outlives_its_timeout_is_stopped_with_its_children(self) -> None:
-        """A shell's child that sleeps past the timeout neither holds the check until it
-        is done nor runs on to write into the staged fixture."""
-        import time
-
-        late = (
-            f'"{sys.executable}" -c "import time, pathlib; time.sleep(5); '
-            "pathlib.Path('late.txt').write_text('x')\" && echo done"
-        )
+        """A shell's child that runs past the timeout neither holds the check until it
+        is done nor runs on to write into the staged fixture. The child here never
+        finishes by itself, so a check that returned with it stopped did not wait."""
         with (
-            mock.patch.object(validate, "_GATE_TIMEOUT_S", 1),
+            contextlib.closing(HeldChild()) as child,
             tempfile.TemporaryDirectory() as d,
         ):
-            ws = Path(d)
-            start = time.monotonic()
-            with self.assertRaises(subprocess.TimeoutExpired):
-                validate.run_gate(late, ws)
-            elapsed = time.monotonic() - start
-            time.sleep(max(0.0, 6.5 - elapsed))
-            left = sorted(p.name for p in ws.iterdir())
-        self.assertLess(elapsed, 4, f"the gate returned after {elapsed:.1f}s")
-        self.assertEqual(left, [])
+            with (
+                first_wait_ends(child, subprocess.TimeoutExpired) as asked,
+                self.assertRaises(subprocess.TimeoutExpired),
+            ):
+                validate.run_gate(f"{child.shell_command} && echo done", Path(d))
+            self.assertTrue(child.stopped(), "the gate returned and its child was not stopped")
+        self.assertEqual(asked, [validate._GATE_TIMEOUT_S])
 
 
 class RenderingTests(unittest.TestCase):

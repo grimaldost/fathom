@@ -2,10 +2,12 @@
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import traceback
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
@@ -147,19 +149,26 @@ def test_error_on_garbage_output():
 
 
 def test_timeout_s_bounds_the_verifier():
-    # A verifier slower than timeout_s → error (timed out); a generous timeout → pass.
+    # A verifier that outlives timeout_s → error (timed out); one that finishes → pass.
     # Verifiers that shell out to heavy harnesses (e.g. pytest) may need large timeouts.
-    script = "import json, sys, time\ntime.sleep(2)\nprint(json.dumps({'ok': True}))\nsys.exit(0)\n"
-    with tempfile.TemporaryDirectory() as tmp:
+    # The first one sleeps 75 s, so its 1 s runs out first and a run that lost the timeout
+    # still ends; the bound each run was given is read from the call.
+    finishes = "import json\nprint(json.dumps({'ok': True}))\n"
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch("subprocess.run", wraps=subprocess.run) as run,
+    ):
         tmp = Path(tmp)
         ws = _make_workspace(tmp, "ws", {"main.py": "x = 1\n"})
-        verify = _write_verify(tmp, "verify.py", script)
-        timed_out = run_verifier(verify, ws, timeout_s=1)
+        slow = "import time\ntime.sleep(75)\n" + finishes
+        timed_out = run_verifier(_write_verify(tmp, "slow.py", slow), ws, timeout_s=1)
         assert timed_out.outcome == "error"
         assert timed_out.criteria is None
-        completed = run_verifier(verify, ws, timeout_s=20)
+        assert timed_out.stderr == "verifier timed out"
+        completed = run_verifier(_write_verify(tmp, "verify.py", finishes), ws, timeout_s=300)
         assert completed.outcome == "pass"
         assert completed.criteria == {"ok": True}
+    assert [call.kwargs["timeout"] for call in run.call_args_list] == [1, 300]
 
 
 def test_error_nonzero_with_garbage_output():

@@ -15,11 +15,12 @@ Three layers, cheapest first:
   1. the pure decision (who holds, who is stale) against handwritten tickets;
   2. the ticket directory, driven in-process;
   3. real contention — several OS processes racing for the same lock directory,
-     each recording when it entered and left, asserted for non-overlap.
+     each marking when it entered and left, and looking for another inside.
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
@@ -37,7 +38,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-import itertools
+from held_child import HeldChild
 
 from fathom import runlock
 from fathom.runlock import (
@@ -170,6 +171,83 @@ class TestDecide(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+# Only there against a test that would hang; no verdict rests on it.
+_GUARD_S = 120.0
+
+
+class _ScriptedClock:
+    """The wall clock, the monotonic clock and the pauses the lock sees, scripted.
+
+    Time moves only when the lock pauses. A pause fires, in order, every event that
+    falls due inside it: a beat, a clock step, a release. So the interleaving of beats
+    and waiting passes is fixed, and nothing depends on how fast the machine is.
+
+    No beat thread runs under it. With *beats*, a lock that starts its heartbeat gets a
+    scripted one, on the same interval; without, a test fires each beat itself.
+    """
+
+    def __init__(self, *, beats: bool = False) -> None:
+        self._beats = beats
+        self.wall = time.time()
+        self.mono = 0.0
+        self._events: list[list] = []  # [due (monotonic), period or None, action]
+        self._firing = False
+
+    def at(self, due: float, action, period: float | None = None) -> None:
+        self._events.append([due, period, action])
+
+    def step(self, seconds: float) -> None:
+        """Move the wall clock alone, as an NTP step or a resume from sleep does."""
+        self.wall += seconds
+
+    def _advance_to(self, mono: float) -> None:
+        if mono > self.mono:
+            self.wall += mono - self.mono
+            self.mono = mono
+
+    def sleep(self, seconds: float) -> None:
+        end = self.mono + seconds
+        if self._firing:  # a pause inside an event (a retried unlink) just passes time
+            self._advance_to(end)
+            return
+        while due := [e for e in self._events if e[0] <= end]:
+            event = min(due, key=lambda e: e[0])
+            self._advance_to(event[0])
+            if event[1] is None:
+                self._events.remove(event)
+            else:
+                event[0] += event[1]
+            self._firing = True
+            try:
+                event[2]()
+            finally:
+                self._firing = False
+        self._advance_to(end)
+
+    def _start_heartbeat(self, lock: RunLock) -> None:
+        if self._beats:
+            lock._beat_stop.clear()
+            every = lock.heartbeat_interval_s
+            self.at(self.mono + every, lock.beat, period=every)
+
+    def patches(self):
+        return (
+            mock.patch("fathom.runlock.time.time", side_effect=lambda: self.wall),
+            mock.patch("fathom.runlock.time.monotonic", side_effect=lambda: self.mono),
+            mock.patch("fathom.runlock.time.sleep", side_effect=self.sleep),
+            mock.patch.object(
+                RunLock, "_start_heartbeat", lambda lock: self._start_heartbeat(lock)
+            ),
+        )
+
+    def install(self, case: unittest.TestCase) -> _ScriptedClock:
+        """Put the clock in place until *case* ends."""
+        for patch in self.patches():
+            patch.start()
+            case.addCleanup(patch.stop)
+        return self
+
+
 class TestTicketDirectory(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="fathom-lock-")
@@ -204,6 +282,7 @@ class TestTicketDirectory(unittest.TestCase):
         self.assertEqual(read_tickets(lock.dir), [])
 
     def test_a_second_acquirer_waits_and_then_holds(self):
+        _ScriptedClock(beats=True).install(self)
         first = self._lock()
         first.acquire()
         second = self._lock()
@@ -232,7 +311,7 @@ class TestTicketDirectory(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        lock.acquire(timeout_s=5.0, poll_s=0.05)
+        lock.acquire(timeout_s=_GUARD_S, poll_s=0.05)
         self.addCleanup(lock.release)
         self.assertFalse(dead.exists(), "a dead holder's claim must be released, not waited on")
 
@@ -242,6 +321,7 @@ class TestTicketDirectory(unittest.TestCase):
         A waiter that reads the directory inside it sees no earlier ticket and starts
         beside the run that was already choosing. The marker closes the window.
         """
+        _ScriptedClock(beats=True).install(self)
         lock = self._lock()
         lock.dir.mkdir(parents=True, exist_ok=True)
         marker = lock.dir / "0000001-cafebabe.choosing"
@@ -262,7 +342,7 @@ class TestTicketDirectory(unittest.TestCase):
         marker.touch()
         old = time.time() - CHOOSING_STALE_AFTER_S - 10
         os.utime(marker, (old, old))
-        lock.acquire(timeout_s=5.0, poll_s=0.02)
+        lock.acquire(timeout_s=_GUARD_S, poll_s=0.02)
         self.addCleanup(lock.release)
         self.assertFalse(marker.exists())
 
@@ -272,7 +352,7 @@ class TestTicketDirectory(unittest.TestCase):
         (lock.dir / "00000000000000000001-0000001-garbage.ticket.json").write_text(
             "{half written", encoding="utf-8"
         )
-        lock.acquire(timeout_s=5.0, poll_s=0.05)
+        lock.acquire(timeout_s=_GUARD_S, poll_s=0.05)
         self.addCleanup(lock.release)
         self.assertTrue(lock.ticket_name)
 
@@ -281,7 +361,7 @@ class TestTicketDirectory(unittest.TestCase):
         lock.acquire()
         self.addCleanup(lock.release)
         before = read_tickets(lock.dir)[0].heartbeat_s
-        deadline = time.monotonic() + 15.0
+        deadline = time.monotonic() + _GUARD_S
         while time.monotonic() < deadline:
             if read_tickets(lock.dir)[0].heartbeat_s > before:
                 return
@@ -321,6 +401,7 @@ class TestTicketOrderIsNotAClockReading(unittest.TestCase):
     def test_a_later_arrival_in_the_same_tick_waits(self):
         """Deterministic: the clock is read inside one tick, and the uids are chosen so
         the later arrival's name sorts first (the losing half of the coin flip)."""
+        _ScriptedClock(beats=True).install(self)
         tick = time.time_ns() // _COARSE_TICK_NS * _COARSE_TICK_NS
         uids = iter([uuid.UUID(int=(1 << 128) - 1), uuid.UUID(int=0)])
         with (
@@ -337,18 +418,16 @@ class TestTicketOrderIsNotAClockReading(unittest.TestCase):
     def test_a_quantised_clock_never_admits_two_holders(self):
         """A scratch repro, kept: with the clock quantised to 15.625 ms and
         real random uids, the second acquirer held beside the first in a substantial
-        minority of runs.
+        minority of runs, those where both fell inside one tick.
 
-        Against the clock-ordered code this fails in most runs but not every run, since
-        the uids are random. The test above is the deterministic regression pin. Against
-        the bakery number this passes every run, because no round depends on the clock."""
-        real_time_ns = time.time_ns
-
-        def coarse() -> int:
-            return real_time_ns() // _COARSE_TICK_NS * _COARSE_TICK_NS
-
+        Here every ticket falls inside one tick, so the clock-ordered code admits a second
+        holder whenever the later uid sorts first: a coin flip per round. The test above is
+        the deterministic regression pin. Against the bakery number this passes every run,
+        because no round depends on the clock."""
+        _ScriptedClock(beats=True).install(self)
+        tick = time.time_ns() // _COARSE_TICK_NS * _COARSE_TICK_NS
         admitted = 0
-        with mock.patch("fathom.runlock.time.time_ns", side_effect=coarse):
+        with mock.patch("fathom.runlock.time.time_ns", return_value=tick):
             for _ in range(50):
                 with tempfile.TemporaryDirectory(prefix="fathom-lock-") as tmp:
                     first = RunLock("b", lock_root=Path(tmp))
@@ -380,7 +459,7 @@ class TestTicketOrderIsNotAClockReading(unittest.TestCase):
 
     def test_acquirers_take_consecutive_numbers(self):
         first = RunLock("b", lock_root=self.root)
-        first.acquire(timeout_s=2.0, poll_s=0.02)
+        first.acquire(timeout_s=_GUARD_S, poll_s=0.02)
         self.addCleanup(first.release)
         self.assertEqual(ticket_number(first.ticket_name), 1)
         self.assertEqual(next_ticket_number(first.dir), 2)
@@ -389,6 +468,7 @@ class TestTicketOrderIsNotAClockReading(unittest.TestCase):
         """A 0.6.2 ticket has no number of its own; its name leads with its created_ns,
         which is read as its number. A 0.7.0 acquirer behind it takes a larger one and
         waits, rather than sorting ahead of a holder that is still beating."""
+        _ScriptedClock(beats=True).install(self)
         d = self.root / "b"
         d.mkdir()
         legacy_ns = time.time_ns()
@@ -443,6 +523,7 @@ class TestATicketThatCannotBeReadIsStillThere(unittest.TestCase):
         self.root = Path(self._tmp.name)
 
     def test_a_holder_whose_ticket_cannot_be_read_still_holds(self):
+        _ScriptedClock(beats=True).install(self)
         holder = RunLock("b", lock_root=self.root, label="holder")
         holder.acquire(timeout_s=2.0, poll_s=0.02)
         self.addCleanup(holder.release)
@@ -462,7 +543,7 @@ class TestATicketThatCannotBeReadIsStillThere(unittest.TestCase):
         os.utime(dead, (old, old))
         waiter = RunLock("b", lock_root=self.root, label="waiter")
         with _unreadable(lambda p: p == dead):
-            waiter.acquire(timeout_s=2.0, poll_s=0.02)
+            waiter.acquire(timeout_s=_GUARD_S, poll_s=0.02)
         self.addCleanup(waiter.release)
         self.assertFalse(dead.exists(), "a dead, unreadable ticket must be released")
 
@@ -471,7 +552,7 @@ class TestATicketThatCannotBeReadIsStillThere(unittest.TestCase):
         up to one interval, and after a clock step by the whole step. A read that is
         refused for a moment (the owner's beat replacing the file) is retried first."""
         holder = RunLock("b", lock_root=self.root, label="holder")
-        holder.acquire(timeout_s=2.0, poll_s=0.02)
+        holder.acquire(timeout_s=_GUARD_S, poll_s=0.02)
         self.addCleanup(holder.release)
         held = holder.dir / holder.ticket_name
         refused: list[Path] = []
@@ -493,7 +574,7 @@ class TestATicketThatCannotBeReadIsStillThere(unittest.TestCase):
         that gave up waited a whole interval, and right after a wake that is the beat
         that has to land before the grace ends."""
         lock = RunLock("b", lock_root=self.root, label="holder", heartbeat_interval_s=3600)
-        lock.acquire(timeout_s=2.0, poll_s=0.02)
+        lock.acquire(timeout_s=_GUARD_S, poll_s=0.02)
         self.addCleanup(lock.release)
         before = read_tickets(lock.dir)[0].heartbeat_s
         refused: list[Path] = []
@@ -550,7 +631,7 @@ class TestReleaseRemovesItsTicket(unittest.TestCase):
 
     def _held(self) -> tuple[RunLock, Path]:
         lock = RunLock("b", lock_root=self.root, label="test")
-        lock.acquire(timeout_s=2.0, poll_s=0.02)
+        lock.acquire(timeout_s=_GUARD_S, poll_s=0.02)
         self.addCleanup(lock.release)
         return lock, lock.dir / lock.ticket_name
 
@@ -601,7 +682,7 @@ class TestReleaseRemovesItsTicket(unittest.TestCase):
         lock = RunLock("b", lock_root=self.root, label="test")
         unlink, refused = _refusing_unlink(lambda p: p.name.endswith(".choosing"), refusals=1)
         with mock.patch("os.unlink", side_effect=unlink):
-            lock.acquire(timeout_s=2.0, poll_s=0.02)
+            lock.acquire(timeout_s=_GUARD_S, poll_s=0.02)
         self.addCleanup(lock.release)
         self.assertEqual(len(refused), 1)
         self.assertEqual(choosing_now(lock.dir), [])
@@ -611,7 +692,7 @@ class TestReleaseRemovesItsTicket(unittest.TestCase):
         than that (a slow disk, a scan) used to land after release had removed the
         ticket, and recreate it with nobody left to beat it."""
         lock = RunLock("b", lock_root=self.root, label="test", heartbeat_interval_s=0.05)
-        lock.acquire(timeout_s=2.0, poll_s=0.02)
+        lock.acquire(timeout_s=_GUARD_S, poll_s=0.02)
         self.addCleanup(lock.release)
         path = lock.dir / lock.ticket_name
         in_write, gate = threading.Event(), threading.Event()
@@ -621,16 +702,16 @@ class TestReleaseRemovesItsTicket(unittest.TestCase):
         def slow_write(target, payload):
             if threading.current_thread().name.startswith("fathom-runlock"):
                 in_write.set()
-                gate.wait(5.0)
+                gate.wait(_GUARD_S)
             real_write(target, payload)
 
         with mock.patch("fathom.runlock._atomic_write_json", side_effect=slow_write):
-            self.assertTrue(in_write.wait(5.0), "no beat started")
+            self.assertTrue(in_write.wait(_GUARD_S), "no beat started")
             thread = lock._beat_thread
             lock.release()
             self.assertFalse(path.exists())
             gate.set()
-            thread.join(5.0)
+            thread.join(_GUARD_S)
         self.assertFalse(thread.is_alive())
         self.assertFalse(path.exists(), "a beat in flight during release() recreated the ticket")
 
@@ -655,56 +736,55 @@ class TestAWaiterStaysInTheQueue(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
 
-    def _counting(self):
-        """Wrap `read_tickets` and `time.sleep` to count calls made on this thread.
+    def _reads_only_after_a_pause(self):
+        """Fail a wait loop that reads the queue again without pausing.
 
-        Every pass of the wait loop either decides or pauses, so a loop that does not
-        spin reads the directory at most once more than it sleeps. That ratio does not
-        depend on how fast the machine is.
+        Every pass of the loop either decides or pauses, so it reads the directory at most
+        once more than it sleeps. The check sits on the read itself: the scripted clock
+        moves only in a pause, so a loop that never pauses would otherwise never end.
         """
-        me = threading.get_ident()
         counts = {"reads": 0, "sleeps": 0}
-        real_read, real_sleep = read_tickets, time.sleep
+        real_read, scripted_sleep = read_tickets, self.clock.sleep
 
         def read(lock_dir):
-            if threading.get_ident() == me:
-                counts["reads"] += 1
+            counts["reads"] += 1
+            self.assertLessEqual(
+                counts["reads"], counts["sleeps"] + 1, "the wait loop re-read without pausing"
+            )
             return real_read(lock_dir)
 
         def sleep(seconds):
-            if threading.get_ident() == me:
-                counts["sleeps"] += 1
-            real_sleep(seconds)
+            counts["sleeps"] += 1
+            scripted_sleep(seconds)
 
-        patches = (
+        for patch in (
             mock.patch("fathom.runlock.read_tickets", side_effect=read),
             mock.patch("fathom.runlock.time.sleep", side_effect=sleep),
-        )
-        return counts, patches
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def test_a_wait_longer_than_the_horizon_still_acquires(self):
-        """Horizon 0.5 s, holder releases at 1.0 s: the waiter must then hold."""
+        """Horizon 0.5 s, holder releases at 1.0 s: the waiter must then hold, in the
+        place it took when it arrived."""
+        self.clock = _ScriptedClock(beats=True).install(self)
         kw = {"lock_root": self.root, "stale_after_s": 0.5, "heartbeat_interval_s": 0.1}
         first = RunLock("b", label="holder", **kw)
         first.acquire(timeout_s=2.0, poll_s=0.02)
         self.addCleanup(first.release)
-        release_at = threading.Timer(1.0, first.release)
-        self.addCleanup(release_at.cancel)
-        release_at.start()
+        self.clock.at(1.0, first.release)
         second = RunLock("b", label="waiter", **kw)
-        counts, (patch_read, patch_sleep) = self._counting()
-        with patch_read, patch_sleep:
-            second.acquire(timeout_s=5.0, poll_s=0.02)
+        self._reads_only_after_a_pause()
+        second.acquire(timeout_s=5.0, poll_s=0.02)
         self.addCleanup(second.release)
-        release_at.join(timeout=5.0)
-        self.assertLessEqual(
-            counts["reads"], counts["sleeps"] + 1, "the wait loop re-read without pausing"
-        )
+        self.assertAlmostEqual(self.clock.mono, 1.0, delta=0.05)
+        self.assertEqual(ticket_number(second.ticket_name), 2, "the waiter lost its place")
 
     def test_a_stale_ticket_that_cannot_be_pruned_does_not_make_the_loop_spin(self):
         """Deterministic spin check: a dead ticket whose unlink is refused stays stale on
         every pass. Before the fix each pass pruned it, failed, and went round again
         without sleeping."""
+        self.clock = _ScriptedClock(beats=True).install(self)
         holder = RunLock("b", lock_root=self.root, label="holder")
         holder.acquire(timeout_s=2.0, poll_s=0.02)
         self.addCleanup(holder.release)
@@ -724,24 +804,16 @@ class TestAWaiterStaysInTheQueue(unittest.TestCase):
         self.addCleanup(dead.unlink, missing_ok=True)
         unlink, refused = _refusing_unlink(lambda p: p == dead, refusals=None)
         waiter = RunLock("b", lock_root=self.root, label="waiter")
-        counts, (patch_read, patch_sleep) = self._counting()
-        with (
-            patch_read,
-            patch_sleep,
-            mock.patch("os.unlink", side_effect=unlink),
-            self.assertRaises(LockTimeout),
-        ):
+        self._reads_only_after_a_pause()
+        with mock.patch("os.unlink", side_effect=unlink), self.assertRaises(LockTimeout):
             waiter.acquire(timeout_s=0.3, poll_s=0.05)
         self.assertTrue(refused, "the dead ticket was never offered for pruning")
-        self.assertLessEqual(
-            counts["reads"], counts["sleeps"] + 1, "the wait loop re-read without pausing"
-        )
 
     def test_an_interrupted_wait_drops_its_ticket_and_stops_beating(self):
         """A waiter now beats from the moment it queues, so an exception mid-wait must
         release, or the ticket would be kept alive for as long as the process lives."""
         holder = RunLock("b", lock_root=self.root, label="holder")
-        holder.acquire(timeout_s=2.0, poll_s=0.02)
+        holder.acquire(timeout_s=_GUARD_S, poll_s=0.02)
         self.addCleanup(holder.release)
         waiter = RunLock("b", lock_root=self.root, label="waiter")
 
@@ -771,7 +843,7 @@ class TestAWaiterStaysInTheQueue(unittest.TestCase):
             return tickets
 
         with mock.patch("fathom.runlock.read_tickets", side_effect=read):
-            lock.acquire(timeout_s=2.0, poll_s=0.02)
+            lock.acquire(timeout_s=_GUARD_S, poll_s=0.02)
         self.addCleanup(lock.release)
         self.assertNotEqual(
             lock.ticket_name, first[0], "the waiter held on a place it may have lost"
@@ -785,7 +857,7 @@ class TestAWaiterStaysInTheQueue(unittest.TestCase):
             mock.patch.object(RunLock, "_start_heartbeat", side_effect=_Interrupted),
             self.assertRaises(_Interrupted),
         ):
-            lock.acquire(timeout_s=1.0, poll_s=0.02)
+            lock.acquire(timeout_s=_GUARD_S, poll_s=0.02)
         self.assertEqual(read_tickets(lock.dir), [])
 
     def test_an_error_after_the_beat_starts_drops_the_ticket_and_stops_the_beat(self):
@@ -802,65 +874,10 @@ class TestAWaiterStaysInTheQueue(unittest.TestCase):
             mock.patch.object(RunLock, "_start_heartbeat", start_then_fail),
             self.assertRaises(_Interrupted),
         ):
-            lock.acquire(timeout_s=1.0, poll_s=0.02)
+            lock.acquire(timeout_s=_GUARD_S, poll_s=0.02)
         self.assertEqual(read_tickets(lock.dir), [])
-        started[0].join(timeout=5.0)
+        started[0].join(timeout=_GUARD_S)
         self.assertFalse(started[0].is_alive(), "the beat thread outlived the failed acquire")
-
-
-class _ScriptedClock:
-    """The wall clock, the monotonic clock and the pauses the lock sees, scripted.
-
-    Time moves only when the lock pauses. A pause fires, in order, every event that
-    falls due inside it: a beat, a clock step, a release. So the interleaving of beats
-    and waiting passes is fixed, and nothing depends on how fast the machine is.
-    """
-
-    def __init__(self) -> None:
-        self.wall = time.time()
-        self.mono = 0.0
-        self._events: list[list] = []  # [due (monotonic), period or None, action]
-        self._firing = False
-
-    def at(self, due: float, action, period: float | None = None) -> None:
-        self._events.append([due, period, action])
-
-    def step(self, seconds: float) -> None:
-        """Move the wall clock alone, as an NTP step or a resume from sleep does."""
-        self.wall += seconds
-
-    def _advance_to(self, mono: float) -> None:
-        if mono > self.mono:
-            self.wall += mono - self.mono
-            self.mono = mono
-
-    def sleep(self, seconds: float) -> None:
-        end = self.mono + seconds
-        if self._firing:  # a pause inside an event (a retried unlink) just passes time
-            self._advance_to(end)
-            return
-        while due := [e for e in self._events if e[0] <= end]:
-            event = min(due, key=lambda e: e[0])
-            self._advance_to(event[0])
-            if event[1] is None:
-                self._events.remove(event)
-            else:
-                event[0] += event[1]
-            self._firing = True
-            try:
-                event[2]()
-            finally:
-                self._firing = False
-        self._advance_to(end)
-
-    def patches(self):
-        return (
-            mock.patch("fathom.runlock.time.time", side_effect=lambda: self.wall),
-            mock.patch("fathom.runlock.time.monotonic", side_effect=lambda: self.mono),
-            mock.patch("fathom.runlock.time.sleep", side_effect=self.sleep),
-            # No beat threads: every beat below is an event the script fires.
-            mock.patch.object(RunLock, "_start_heartbeat", lambda _self: None),
-        )
 
 
 class TestAGapLongerThanTheHorizon(unittest.TestCase):
@@ -879,10 +896,7 @@ class TestAGapLongerThanTheHorizon(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix="fathom-lock-")
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
-        self.clock = _ScriptedClock()
-        for patch in self.clock.patches():
-            patch.start()
-            self.addCleanup(patch.stop)
+        self.clock = _ScriptedClock().install(self)
 
     def _lock(self, label: str) -> RunLock:
         return RunLock("b", lock_root=self.root, label=label, **self.KW)
@@ -992,10 +1006,7 @@ class TestTheTrialBoundarySeesALossAtOnce(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix="fathom-lock-")
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
-        self.clock = _ScriptedClock()
-        for patch in self.clock.patches():
-            patch.start()
-            self.addCleanup(patch.stop)
+        self.clock = _ScriptedClock().install(self)
 
     def _holder(self) -> tuple[RunLock, Path]:
         holder = RunLock("b", lock_root=self.root, label="holder", **self.KW)
@@ -1061,7 +1072,7 @@ class TestTheBeatSurvivesItsOwnErrors(unittest.TestCase):
         """Injected at `Path.exists`, so it holds on 3.13+ too, where `exists` swallows
         the stat error itself."""
         lock = RunLock("b", lock_root=self.root, label="holder")
-        lock.acquire(timeout_s=2.0, poll_s=0.02)
+        lock.acquire(timeout_s=_GUARD_S, poll_s=0.02)
         self.addCleanup(lock.release)
         held = lock.dir / lock.ticket_name
         real_exists = Path.exists
@@ -1078,7 +1089,7 @@ class TestTheBeatSurvivesItsOwnErrors(unittest.TestCase):
 
     def test_the_beat_thread_survives_an_error_and_keeps_beating(self):
         lock = RunLock("b", lock_root=self.root, label="holder", heartbeat_interval_s=0.05)
-        lock.acquire(timeout_s=2.0, poll_s=0.02)
+        lock.acquire(timeout_s=_GUARD_S, poll_s=0.02)
         self.addCleanup(lock.release)
         thread = lock._beat_thread
         real_beat_once = RunLock._beat_once
@@ -1091,7 +1102,7 @@ class TestTheBeatSurvivesItsOwnErrors(unittest.TestCase):
             real_beat_once(lock_self)
 
         with mock.patch.object(RunLock, "_beat_once", first_beat_fails):
-            deadline = time.monotonic() + 10.0
+            deadline = time.monotonic() + _GUARD_S
             while len(calls) < 3 and time.monotonic() < deadline:
                 time.sleep(0.05)
         self.assertTrue(thread.is_alive(), "the beat thread died")
@@ -1126,8 +1137,9 @@ class TestStopRequests(unittest.TestCase):
 
     def test_a_request_older_than_this_holder_does_not_halt_it(self):
         """A stop left behind by yesterday's run must not kill today's before it buys."""
-        request_stop("b", lock_root=self.root, reason="yesterday")
-        time.sleep(0.01)
+        yesterday = time.time() - 86_400
+        with mock.patch("fathom.runlock.time.time", return_value=yesterday):
+            request_stop("b", lock_root=self.root, reason="yesterday")
         lock = RunLock("b", lock_root=self.root)
         lock.acquire()
         self.addCleanup(lock.release)
@@ -1146,18 +1158,65 @@ class TestStopRequests(unittest.TestCase):
 
 _CONTENDER = textwrap.dedent(
     """
-    import json, os, sys, time
+    import pathlib, sys, time
     sys.path.insert(0, sys.argv[1])
-    from fathom.runlock import RunLock
+    from fathom import runlock
 
-    root, log, label = sys.argv[2], sys.argv[3], sys.argv[4]
-    lock = RunLock("b", lock_root=root, label=label, heartbeat_interval_s=0.2)
-    with lock.held(timeout_s=60.0, poll_s=0.02):
-        enter = time.time()
-        time.sleep(0.15)          # a "trial"
-        leave = time.time()
-    with open(log, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"pid": os.getpid(), "enter": enter, "leave": leave}) + "\\n")
+    root, marks, label = sys.argv[2], pathlib.Path(sys.argv[3]), sys.argv[4]
+    others = [name for name in sys.argv[5:] if name != label]
+    guard = time.monotonic() + 120  # only against a hang
+
+    def marked(prefix):
+        return {p.name for p in marks.glob(prefix + ".*")}
+
+    def wait_until(reached):
+        while not reached():
+            if time.monotonic() > guard:
+                sys.exit(label + ": the other contenders never got there")
+            time.sleep(0.01)
+
+    # Each read of the queue is marked, so a holder can see that the others looked.
+    real_read, reads = runlock.read_tickets, 0
+
+    def read(lock_dir):
+        global reads
+        tickets = real_read(lock_dir)
+        reads += 1
+        (marks / f"read.{label}.{reads}").touch()
+        return tickets
+
+    runlock.read_tickets = read
+
+    def looked_and_waited(other, before):
+        # A second read since this contender entered means that a whole decision fell in
+        # between, taken while this one was inside, and that it was to wait.
+        return len(marked("read." + other) - before[other]) >= 2
+
+    (marks / f"ready.{label}").touch()
+    wait_until(lambda: all((marks / f"ready.{name}").exists() for name in others))
+    lock = runlock.RunLock("b", lock_root=root, label=label, heartbeat_interval_s=0.2)
+    with lock.held(timeout_s=120.0, poll_s=0.02):
+        earlier = marked("enter")
+        (marks / f"enter.{label}").touch()
+        beside = {
+            name
+            for name in others
+            if (marks / f"enter.{name}").exists() and not (marks / f"leave.{name}").exists()
+        }
+        before = {name: marked("read." + name) for name in others}
+        wait_until(
+            lambda: all(
+                (marks / f"enter.{name}").exists() or looked_and_waited(name, before)
+                for name in others
+            )
+        )
+        # Whoever came in since: one that marked after the look above may find this
+        # contender already gone by the time it looks itself.
+        since = marked("enter") - earlier
+        beside |= {name for name in others if f"enter.{name}" in since}
+        (marks / f"leave.{label}").touch()
+    if beside:
+        sys.exit(f"{label} was inside the lock beside {sorted(beside)}")
     """
 )
 
@@ -1165,70 +1224,58 @@ _CONTENDER = textwrap.dedent(
 class TestRealContention(unittest.TestCase):
     """Six OS processes race for one lock; no two may be inside it at once.
 
-    Non-vacuity was checked by hand: replacing RunLock with a no-op in the contender
-    makes 3 of 3 adjacent pairs overlap, so this assertion fails for the right reason
-    rather than because the processes happened not to collide.
+    No clock decides it. The six start together, and each marks when it enters and when it
+    leaves. A contender inside stays until every other one has either been inside or read
+    the queue and decided to wait, so a lock that lets a second one in does so while the
+    first is still there. Before it marks its leave, it reports whoever it found inside
+    on coming in and whoever has marked an entry since.
     """
 
     def test_no_two_holders_overlap(self):
         src = str(Path(__file__).parent.parent / "src")
+        labels = [f"run-{i}" for i in range(6)]
         with tempfile.TemporaryDirectory(prefix="fathom-race-") as tmp:
             tmp_p = Path(tmp)
             script = tmp_p / "contender.py"
             script.write_text(_CONTENDER, encoding="utf-8")
-            log = tmp_p / "log.jsonl"
-            root = str(tmp_p / "locks")
+            marks = tmp_p / "marks"
+            marks.mkdir()
             procs = [
                 subprocess.Popen(
-                    [sys.executable, str(script), src, root, str(log), f"run-{i}"],
+                    [
+                        *(sys.executable, str(script), src),
+                        *(str(tmp_p / "locks"), str(marks), label, *labels),
+                    ],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
-                for i in range(6)
+                for label in labels
             ]
-            for p in procs:
-                _out, err = p.communicate(timeout=120)
-                self.assertEqual(p.returncode, 0, err.decode("utf-8", "replace"))
+            try:
+                failures = []
+                for p in procs:
+                    _out, err = p.communicate(timeout=300)
+                    if p.returncode != 0:
+                        failures.append(err.decode("utf-8", "replace"))
+            finally:
+                for p in procs:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=_GUARD_S)
+            left = sorted(p.name for p in marks.glob("leave.*"))
 
-            spans = [
-                json.loads(line)
-                for line in log.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
-
-        self.assertEqual(len(spans), 6, "every contender must eventually get the lock")
-        spans.sort(key=lambda s: s["enter"])
-        for earlier, later in itertools.pairwise(spans):
-            self.assertLessEqual(
-                earlier["leave"],
-                later["enter"],
-                "two processes were inside the lock at the same time",
-            )
+        self.assertEqual(failures, [], "a contender was inside beside another, or never got in")
+        self.assertEqual(
+            left,
+            [f"leave.{label}" for label in labels],
+            "every contender must eventually get the lock",
+        )
 
 
-# A two-level tree for the `--now` escalation: this script starts a grandchild that
-# touches a beat file every 50ms and then sleeps. Killing only the parent leaves the
-# grandchild beating, which is exactly the `uv -> fathom -> claude` survival that was
-# costly to clear by hand.
-_TREE_GRANDCHILD = textwrap.dedent(
-    """
-    import sys, time
-    while True:
-        with open(sys.argv[1], "w", encoding="utf-8") as fh:
-            fh.write(str(time.time()))
-        time.sleep(0.05)
-    """
-)
-
-_TREE_PARENT = textwrap.dedent(
-    """
-    import subprocess, sys, tempfile, time, pathlib
-    src = pathlib.Path(tempfile.mkdtemp()) / "grandchild.py"
-    src.write_text(sys.argv[2], encoding="utf-8")
-    subprocess.Popen([sys.executable, str(src), sys.argv[1]])
-    time.sleep(60)
-    """
-)
+# A two-level tree for the `--now` escalation: this script starts a grandchild and waits
+# for it. Killing only the parent leaves the grandchild running, which is exactly the
+# `uv -> fathom -> claude` survival that was costly to clear by hand.
+_TREE_PARENT = "import subprocess, sys; subprocess.Popen(sys.argv[1:]).wait()"
 
 
 class TestDescendantWalk(unittest.TestCase):
@@ -1322,80 +1369,48 @@ class TestTerminateProcessTree(unittest.TestCase):
         self.assertFalse(killed, detail)
         self.assertIn("refusing", detail)
 
+    def _child(self, *wrapper: str) -> tuple[HeldChild, subprocess.Popen]:
+        """A running child that never ends by itself, and the process started for it: the
+        child's own, or the one *wrapper* runs it under."""
+        child = HeldChild()
+        proc = subprocess.Popen(
+            [*wrapper, *child.argv], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+        def end():
+            child.close()  # the child ends, and with it a parent that waits for it
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=_GUARD_S)
+
+        self.addCleanup(end)
+        child.wait_running()
+        return child, proc
+
     def test_a_sibling_in_the_same_group_survives(self):
         """The regression CI paid for: a bystander sharing our process group lives."""
-        bystander = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(30)"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        target = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(30)"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        try:
-            terminate_process_tree(target.pid)
-            target.wait(timeout=30)
-            self.assertIsNone(
-                bystander.poll(), "terminating one holder must not reach its siblings"
-            )
-        finally:
-            for p in (bystander, target):
-                if p.poll() is None:
-                    p.kill()
-                    p.wait(timeout=10)
+        bystander, _ = self._child()
+        target, proc = self._child()
+        terminate_process_tree(proc.pid)
+        self.assertTrue(target.stopped(), "the target was not terminated")
+        self.assertTrue(bystander.answers(), "terminating one holder must not reach its siblings")
 
     def test_a_grandchild_dies_with_the_tree(self):
         """`uv -> fathom -> claude`: the unit that has to go is the tree."""
-        with tempfile.TemporaryDirectory(prefix="fathom-tree-") as tmp:
-            beat = Path(tmp) / "grandchild.beat"
-            child_src = Path(tmp) / "child.py"
-            child_src.write_text(_TREE_PARENT, encoding="utf-8")
-            parent = subprocess.Popen(
-                [sys.executable, str(child_src), str(beat), _TREE_GRANDCHILD],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            try:
-                deadline = time.monotonic() + 20
-                while time.monotonic() < deadline and not beat.exists():
-                    time.sleep(0.05)
-                self.assertTrue(beat.exists(), "the grandchild never started beating")
-
-                terminate_process_tree(parent.pid)
-                time.sleep(1.5)
-                # Liveness by artifact, not by pid: robust to zombies and reparenting.
-                stopped_at = beat.stat().st_mtime
-                time.sleep(1.5)
-                self.assertEqual(
-                    beat.stat().st_mtime,
-                    stopped_at,
-                    "the grandchild outlived the tree it belonged to",
-                )
-            finally:
-                if parent.poll() is None:
-                    parent.kill()
-                    parent.wait(timeout=10)
+        grandchild, parent = self._child(sys.executable, "-c", _TREE_PARENT)
+        terminate_process_tree(parent.pid)
+        self.assertTrue(grandchild.stopped(), "the grandchild outlived the tree it belonged to")
 
     def test_kills_a_live_child(self):
-        proc = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(60)"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        try:
-            killed, detail = terminate_process_tree(proc.pid)
-            self.assertTrue(killed, detail)
-            proc.wait(timeout=30)
-        finally:
-            if proc.poll() is None:  # pragma: no cover - only on a failed kill
-                proc.kill()
-                proc.wait(timeout=10)
+        child, proc = self._child()
+        killed, detail = terminate_process_tree(proc.pid)
+        self.assertTrue(killed, detail)
+        self.assertTrue(child.stopped())
+        proc.wait(timeout=_GUARD_S)
 
     def test_a_pid_that_is_gone_is_reported_not_raised(self):
         proc = subprocess.Popen([sys.executable, "-c", "pass"])
-        proc.wait(timeout=30)
+        proc.wait(timeout=_GUARD_S)
         killed, detail = terminate_process_tree(proc.pid)
         self.assertIsInstance(killed, bool)
         self.assertIsInstance(detail, str)
@@ -1464,22 +1479,22 @@ class TestTaskkillRecheckOnWindows(unittest.TestCase):
             self.assertFalse(terminate_process_tree(10776)[0])
 
     def test_a_running_process_is_not_gone_and_an_exited_one_is(self):
-        proc = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(60)"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        try:
-            self.assertFalse(runlock._windows_process_gone(proc.pid, wait_s=0))
-            proc.kill()
-            proc.wait(timeout=30)
-            # This test's Popen still holds a handle, so the process can still be
-            # opened: it must count as gone all the same.
-            self.assertTrue(runlock._windows_process_gone(proc.pid, wait_s=0))
-        finally:
-            if proc.poll() is None:
+        with contextlib.closing(HeldChild()) as child:
+            proc = subprocess.Popen(
+                child.argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            try:
+                child.wait_running()
+                self.assertFalse(runlock._windows_process_gone(proc.pid, wait_s=0))
                 proc.kill()
-                proc.wait(timeout=10)
+                proc.wait(timeout=_GUARD_S)
+                # This test's Popen still holds a handle, so the process can still be
+                # opened: it must count as gone all the same.
+                self.assertTrue(runlock._windows_process_gone(proc.pid, wait_s=0))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=_GUARD_S)
 
 
 class LockDirectoryTests(unittest.TestCase):
@@ -1491,8 +1506,6 @@ class LockDirectoryTests(unittest.TestCase):
     """
 
     def test_the_default_is_absolute_and_under_the_working_directory(self):
-        import contextlib
-
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
             here = Path.cwd()
             d = runlock.lock_dir_for("bank")
@@ -1500,8 +1513,6 @@ class LockDirectoryTests(unittest.TestCase):
             self.assertEqual(d, here / runlock.LOCK_ROOT / "bank")
 
     def test_a_lock_keeps_its_directory_when_the_working_directory_changes(self):
-        import contextlib
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "root"
             other = Path(tmp) / "other"
@@ -1510,7 +1521,7 @@ class LockDirectoryTests(unittest.TestCase):
             with contextlib.chdir(root):
                 lock = runlock.RunLock("bank", label="test")
             with contextlib.chdir(other):
-                lock.acquire(timeout_s=5.0, poll_s=0.01)
+                lock.acquire(timeout_s=_GUARD_S, poll_s=0.01)
                 try:
                     self.assertTrue((root / ".fathom" / "locks" / "bank").is_dir())
                     self.assertFalse((other / ".fathom").exists())
