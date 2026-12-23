@@ -3,8 +3,9 @@
 A test about stopping a process needs three facts: the child was running before the stop,
 the stop reached it, and a child that should live still does. Sleeps and deadlines answer
 all three by how fast the machine is. :class:`HeldChild` answers them by what happened: the
-child connects to a socket of the test when it starts, stays until the test lets go, and
-its end closes the connection, whatever ended it and whoever its parent was by then.
+child connects to a socket of the test when it starts, says so there once it has printed,
+stays until the test lets go, and its end closes the connection, whatever ended it and
+whoever its parent was by then.
 
 :func:`first_wait_ends` does the same for a timeout: it ends the product's wait on its
 command once the child is known to run, instead of letting a short timeout expire.
@@ -30,6 +31,7 @@ _SOURCE = (
     "import socket, sys; "
     "s = socket.create_connection(('127.0.0.1', int(sys.argv[1]))); "
     "print('running', flush=True); "
+    "s.sendall(b'+'); "  # sent only by a child that outlived its own print
     "[s.sendall(b'.') for _ in iter(lambda: s.recv(1), b'')]"
 )
 
@@ -41,6 +43,7 @@ class HeldChild:
         self._listener = socket.create_server(("127.0.0.1", 0))
         self._listener.settimeout(HANG_GUARD_S)
         self._connection: socket.socket | None = None
+        self._running = False
         self._let_go = False
 
     @property
@@ -55,14 +58,22 @@ class HeldChild:
         return f'"{program}" {flag} "{source}" {port}'
 
     def wait_running(self) -> None:
-        """Return once the child runs; raise ``TimeoutError`` if it never starts."""
+        """Return once the child has printed; raise if it never gets that far.
+
+        A child that connects and then ends by itself, on a ``print`` into a pipe nobody
+        reads for one, was never running, so it cannot count as stopped.
+        """
         if self._connection is None:
             self._connection, _ = self._listener.accept()
             self._connection.settimeout(HANG_GUARD_S)
+        if not self._running:
+            if self._connection.recv(1) != b"+":
+                raise RuntimeError("the child ended before it was running")
+            self._running = True
 
     def answers(self) -> bool:
         """True when the child is alive: it sends back what it is asked."""
-        assert self._connection is not None, "the child was never seen running"
+        assert self._running, "the child was never seen running"
         try:
             self._connection.sendall(b"?")
             return self._connection.recv(1) == b"."
@@ -75,7 +86,7 @@ class HeldChild:
         Waits for the end, because a kill is delivered asynchronously. A child nobody
         stopped never ends by itself, so for that one only the hang guard ends the wait.
         """
-        assert self._connection is not None, "the child was never seen running"
+        assert self._running, "the child was never seen running"
         if self._let_go:
             return False
         try:

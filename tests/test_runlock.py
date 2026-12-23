@@ -1196,12 +1196,13 @@ _CONTENDER = textwrap.dedent(
     wait_until(lambda: all((marks / f"ready.{name}").exists() for name in others))
     lock = runlock.RunLock("b", lock_root=root, label=label, heartbeat_interval_s=0.2)
     with lock.held(timeout_s=120.0, poll_s=0.02):
+        earlier = marked("enter")
         (marks / f"enter.{label}").touch()
-        beside = [
+        beside = {
             name
             for name in others
             if (marks / f"enter.{name}").exists() and not (marks / f"leave.{name}").exists()
-        ]
+        }
         before = {name: marked("read." + name) for name in others}
         wait_until(
             lambda: all(
@@ -1209,9 +1210,13 @@ _CONTENDER = textwrap.dedent(
                 for name in others
             )
         )
+        # Whoever came in since: one that marked after the look above may find this
+        # contender already gone by the time it looks itself.
+        since = marked("enter") - earlier
+        beside |= {name for name in others if f"enter.{name}" in since}
         (marks / f"leave.{label}").touch()
     if beside:
-        sys.exit(f"{label} was inside the lock beside {beside}")
+        sys.exit(f"{label} was inside the lock beside {sorted(beside)}")
     """
 )
 
@@ -1222,7 +1227,8 @@ class TestRealContention(unittest.TestCase):
     No clock decides it. The six start together, and each marks when it enters and when it
     leaves. A contender inside stays until every other one has either been inside or read
     the queue and decided to wait, so a lock that lets a second one in does so while the
-    first is still there, and whichever entered last sees the other's mark.
+    first is still there. Before it marks its leave, it reports whoever it found inside
+    on coming in and whoever has marked an entry since.
     """
 
     def test_no_two_holders_overlap(self):

@@ -1573,19 +1573,28 @@ class SubjectProcessTests(unittest.TestCase):
     def test_what_the_subject_leaves_running_dies_with_it(self) -> None:
         """A background child (a `fathom run` left behind) does not outlive the subject.
 
-        The subject starts it after reading its prompt and exits once it runs, so the
-        harness has taken charge of the subject by then. The base interpreter, because a
-        virtual environment's `python.exe` is a launcher on Windows: the subject proper
-        would be its child, started before the harness could take charge of it."""
+        The subject starts it after reading its prompt and exits once the test has seen it
+        running, so the harness has taken charge of the subject by then. The base
+        interpreter, because a virtual environment's `python.exe` is a launcher on
+        Windows: the subject proper would be its child, started before the harness could
+        take charge of it."""
+        seen = self.tmp / "seen-running"
+
+        def watch() -> str | None:
+            self.child.wait_running()
+            seen.touch()
+            return None
+
         code = (
-            "import subprocess, sys; sys.stdin.read(); "
-            f"p = subprocess.Popen({self.child.argv!r}, stdout=subprocess.PIPE); "
-            "p.stdout.readline()"
+            "import os, subprocess, sys, time\n"
+            "sys.stdin.read()\n"
+            f"p = subprocess.Popen({self.child.argv!r}, stdout=subprocess.PIPE)\n"
+            f"while p.poll() is None and not os.path.exists({str(seen)!r}):\n"
+            "    time.sleep(0.01)\n"
         )
         python = getattr(sys, "_base_executable", None) or sys.executable
-        run = self._run(code, timeout_s=300, program=python)
+        run = self._run(code, timeout_s=300, program=python, watch=watch, poll_s=0.01)
         self.assertEqual(run.exit_code, 0)
-        self.child.wait_running()
         self.assertTrue(self.child.stopped(), "the background child outlived the subject")
 
     def test_a_program_that_cannot_start_leaves_no_stream(self) -> None:

@@ -151,8 +151,8 @@ def test_error_on_garbage_output():
 def test_timeout_s_bounds_the_verifier():
     # A verifier that outlives timeout_s → error (timed out); one that finishes → pass.
     # Verifiers that shell out to heavy harnesses (e.g. pytest) may need large timeouts.
-    # The first one sleeps ten minutes, so its 1 s runs out first on any machine; the bound
-    # each run was given is read from the call.
+    # The first one sleeps 75 s, so its 1 s runs out first and a run that lost the timeout
+    # still ends; the bound each run was given is read from the call.
     finishes = "import json\nprint(json.dumps({'ok': True}))\n"
     with (
         tempfile.TemporaryDirectory() as tmp,
@@ -160,7 +160,7 @@ def test_timeout_s_bounds_the_verifier():
     ):
         tmp = Path(tmp)
         ws = _make_workspace(tmp, "ws", {"main.py": "x = 1\n"})
-        slow = "import time\ntime.sleep(600)\n" + finishes
+        slow = "import time\ntime.sleep(75)\n" + finishes
         timed_out = run_verifier(_write_verify(tmp, "slow.py", slow), ws, timeout_s=1)
         assert timed_out.outcome == "error"
         assert timed_out.criteria is None
