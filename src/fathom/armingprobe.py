@@ -35,7 +35,7 @@ from fathom.arming import ArmingObservation, file_sha256
 from fathom.scenario import ResolvedScenario
 
 if TYPE_CHECKING:
-    from fathom.adapters.claude_cli import Spawn
+    from fathom.adapters.process import Spawn
 
 # Cheap defaults — the probe reads pre-turn events, so capability is irrelevant.
 PROBE_MODEL = "claude-haiku-5-5"
@@ -112,7 +112,8 @@ class RealArmingProbe:
         return cached
 
     def _observe_uncached(self, scenario: ResolvedScenario) -> ArmingObservation:
-        from fathom.adapters.claude_cli import ClaudeCliRunner, _subprocess_spawn, cleanup_dir
+        from fathom.adapters.claude_cli import ClaudeCliRunner, _subprocess_spawn
+        from fathom.adapters.process import cleanup_dir
 
         spawn = self._spawn or _subprocess_spawn
         captured: dict[str, Any] = {

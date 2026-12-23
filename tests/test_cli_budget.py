@@ -6,6 +6,7 @@ so there was no way to set the cap from a pilot's observed cost. These stub-only
 preserves the 5.0 default.
 """
 
+import dataclasses
 import json
 import sys
 import unittest
@@ -60,6 +61,144 @@ class TestBudgetCapThreading(unittest.TestCase):
             _default_runner_factory(_scenario()).default_max_budget_usd,
             "the mirrored default drifted from the adapter's real cap",
         )
+
+    def test_the_mirrored_default_is_the_registered_one(self):
+        from fathom.adapters.registry import ADAPTERS
+        from fathom.cli import _DEFAULT_SPAWN_BUDGET_USD
+
+        self.assertEqual(_DEFAULT_SPAWN_BUDGET_USD, ADAPTERS["claude-cli"].default_spawn_cap_usd)
+
+
+class TestCeilingByAdapter(unittest.TestCase):
+    """The plan counts only caps an adapter enforces, and names the adapters that have none."""
+
+    def setUp(self):
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def _register(self, **caps):
+        from unittest import mock
+
+        from fathom.adapters.registry import ADAPTERS
+
+        patch = mock.patch.dict(
+            ADAPTERS,
+            {
+                name: dataclasses.replace(
+                    ADAPTERS["claude-cli"],
+                    name=name,
+                    enforces_spawn_cap=cap is not None,
+                    default_spawn_cap_usd=cap,
+                )
+                for name, cap in caps.items()
+            },
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _plan(self, *adapters, **kw):
+        import io
+
+        from fathom.cli import run_matrix
+        from fathom.taskbank import Bank, Task
+
+        task = Task(
+            id="t",
+            instruction="x",
+            limits={},
+            verify={"entry": "verify.py"},
+            task_dir=self.root,
+        )
+        arms = [
+            dataclasses.replace(
+                _scenario(), name=f"arm{i}", adapter=adapter, config_hash=f"{i}" * 64
+            )
+            for i, adapter in enumerate(adapters)
+        ]
+        out = io.StringIO()
+        code = run_matrix(
+            Bank(name="b", dataset_version="v1", tasks=[task], holdout=[]),
+            arms,
+            1,
+            dry_run=True,
+            ledger_dir=self.root / "ledger",
+            out=out,
+            **kw,
+        )
+        self.assertEqual(code, 0)
+        return out.getvalue()
+
+    def test_an_uncapped_adapter_adds_nothing_to_the_ceiling_and_is_named_once(self):
+        self._register(uncapped=None)
+        for cap, ceiling in ((None, "$5.00"), (2.0, "$2.00")):
+            with self.subTest(max_budget_usd=cap):
+                text = self._plan("claude-cli", "uncapped", "uncapped", max_budget_usd=cap)
+                self.assertIn(
+                    f"planned:  3 trials (0 already done)  ceiling: {ceiling} "
+                    "(leaves out 2 trials without a cap)\n",
+                    text,
+                )
+                (line,) = [ln for ln in text.splitlines() if "no per-spawn cap" in ln]
+                self.assertEqual(
+                    line,
+                    "uncapped arms: no per-spawn cap is enforced; "
+                    "the dollar ceiling leaves them out",
+                )
+
+    def test_an_adapter_held_to_loopback_providers_says_that_instead(self):
+        text = self._plan("claude-cli", "opencode-cli")
+        self.assertIn("ceiling: $5.00 (leaves out 1 trial without a cap)\n", text)
+        (line,) = [ln for ln in text.splitlines() if "no per-spawn cap" in ln]
+        self.assertEqual(
+            line,
+            "opencode-cli arms: no per-spawn cap is enforced; "
+            "this release runs them only against loopback providers",
+        )
+
+    def test_the_ceiling_leaves_out_only_trials_that_are_planned(self):
+        self.assertIn(
+            "planned:  1 trials (0 already done)  ceiling: $5.00\n",
+            self._plan("claude-cli", "opencode-cli", limit=1),
+        )
+        self.assertIn(
+            "ceiling: $0.00 (leaves out 1 trial without a cap)\n", self._plan("opencode-cli")
+        )
+
+    def test_one_more_repeat_says_what_its_ceiling_leaves_out(self):
+        for adapters, ceiling in (
+            (("claude-cli",), "ceiling $5.00 for 1 trials"),
+            (
+                ("claude-cli", "opencode-cli"),
+                "ceiling $5.00 (leaves out 1 trial without a cap) for 2 trials",
+            ),
+        ):
+            self._complete(len(adapters))
+            with self.subTest(adapters=adapters):
+                self.assertIn(
+                    f"\none more repeat: {ceiling} (one per arm and task); plan it with "
+                    "--repeats 2\n",
+                    self._plan(*adapters),
+                )
+
+    def _complete(self, arms):
+        import fathom.ledger as ledger
+
+        for i in range(arms):
+            row = {"kind": "trial", "bank": "b", "dataset_version": "v1", "task_id": "t"}
+            row |= {"config_hash": f"{i}" * 64, "repeat": 0, "status": "completed"}
+            row |= {"tool_git_sha": "", "cli_version": "", "pin_level": "strong"}
+            ledger.append_record("b", row, ledger_dir=self.root / "ledger")
+
+    def test_a_capped_adapter_is_priced_at_its_own_default(self):
+        self._register(cheap=0.5)
+        self.assertIn("ceiling: $5.50", self._plan("claude-cli", "cheap"))
+        self.assertIn("ceiling: $4.00", self._plan("claude-cli", "cheap", max_budget_usd=2.0))
+
+    def test_a_claude_plan_says_nothing_about_caps(self):
+        self.assertNotIn("per-spawn cap", self._plan("claude-cli"))
 
 
 class TestZeroCapIsHonoured(unittest.TestCase):
@@ -150,13 +289,19 @@ class TestExpectedSpend(unittest.TestCase):
             task_dir=self._tmp,
         )
 
-    def _scenario(self, strategy="single-session", model="example-model", config_hash="a" * 64):
+    def _scenario(
+        self,
+        strategy="single-session",
+        model="example-model",
+        config_hash="a" * 64,
+        adapter="claude-cli",
+    ):
         from fathom.scenario import LimitsOverride, ResolvedScenario, ToolsConfig
 
         return ResolvedScenario(
             name="bare",
             config_hash=config_hash,
-            adapter="claude-cli",
+            adapter=adapter,
             model=model,
             strategy=strategy,
             effort="high",
@@ -184,6 +329,7 @@ class TestExpectedSpend(unittest.TestCase):
         config_hash="b" * 64,
         preimage=True,
         sources=None,
+        adapter=None,
     ):
         """One recorded trial: a run row per entry of `costs`, then the trial row."""
         key = {
@@ -196,7 +342,10 @@ class TestExpectedSpend(unittest.TestCase):
             "cli_version": "1.0",
             "pin_level": "strong",
         }
-        pre = json.dumps({"strategy": strategy, "model": model}) if preimage else ""
+        fields = {"strategy": strategy, "model": model}
+        if adapter is not None:
+            fields["adapter"] = adapter
+        pre = json.dumps(fields) if preimage else ""
         for i, cost in enumerate(costs):
             self._append(
                 {
@@ -384,6 +533,65 @@ class TestExpectedSpend(unittest.TestCase):
         (line,) = _expected_lines(text)
         self.assertNotIn("~$", line)
         self.assertIn("no history for strategy nudge (4 planned trials)", line)
+
+    def _opencode_history(self):
+        for i in range(6):
+            self._trial(f"free-{i}", [0.0], adapter="opencode-cli", config_hash="e" * 64)
+
+    def _opencode_scenario(self):
+        return self._scenario(adapter="opencode-cli", config_hash="e" * 64)
+
+    def test_the_history_of_another_adapter_does_not_price_a_claude_arm(self):
+        self._history()
+        _, alone = self._plan()
+        self._opencode_history()
+        _, beside = self._plan()
+        self.assertEqual(_expected_lines(beside), _expected_lines(alone))
+        self.assertIn("~$0.80 for 4", beside)
+
+    def test_nor_does_a_claude_history_price_another_adapters_arm(self):
+        self._history()
+        _, text = self._plan([self._opencode_scenario()])
+        self.assertEqual(_expected_lines(text), [])
+
+    def test_each_adapter_is_priced_from_its_own_trials_and_named(self):
+        self._history()
+        self._opencode_history()
+        _, text = self._plan([self._scenario(), self._opencode_scenario()])
+        (line,) = _expected_lines(text)
+        self.assertEqual(
+            line,
+            "expected: ~$0.80 for 8 planned trials (median per trial from 9 completed trials "
+            "in this ledger: single-session $0.20 n=3; single-session on opencode-cli $0.00 n=6; "
+            "single-session/example-model on opencode-cli $0.00 n=6); an estimate, not a cap",
+        )
+
+    def test_an_adapter_without_history_is_named_not_priced(self):
+        self._history()
+        _, text = self._plan([self._scenario(), self._opencode_scenario()])
+        (line,) = _expected_lines(text)
+        self.assertIn("expected: ~$0.80 for 4 planned trials", line)
+        self.assertIn(
+            "no history for strategy single-session on opencode-cli (4 planned trials)", line
+        )
+
+    def test_a_row_without_a_preimage_takes_the_adapter_of_its_scenario(self):
+        self._history()
+        for i in range(3):
+            self._trial(f"free-{i}", [0.0], preimage=False, config_hash="e" * 64)
+        _, text = self._plan([self._scenario(), self._opencode_scenario()])
+        (line,) = _expected_lines(text)
+        self.assertIn("single-session $0.20 n=3;", line)
+        self.assertIn("single-session on opencode-cli $0.00 n=3)", line)
+
+    def test_a_row_whose_adapter_is_not_a_known_one_ran_on_claude(self):
+        """Nothing checked the value when such a row was written, and `claude` ran the arm."""
+        self._history()
+        for value in ("claude", "", ["claude-cli"]):
+            self._trial(f"odd-{value}", [0.20], adapter=value)
+        _, text = self._plan()
+        (line,) = _expected_lines(text)
+        self.assertIn("single-session $0.20 n=6;", line)
 
 
 if __name__ == "__main__":

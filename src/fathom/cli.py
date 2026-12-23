@@ -41,9 +41,11 @@ from fathom.taskbank import (
 
 _DEFAULT_REPEATS = 2
 _DEFAULT_BASE_BRANCH = "main"
-# The adapter's own per-spawn cap (ClaudeCliRunner.default_max_budget_usd). Mirrored
-# here so the plan's ceiling is computed from the cap that will actually bound the
-# spawns when --max-budget-usd is not given; test_cli_budget asserts the two agree.
+# The claude-cli adapter's own per-spawn cap (its default_spawn_cap_usd in
+# fathom.adapters.registry, and ClaudeCliRunner.default_max_budget_usd). The plan prices an
+# arm at its adapter's registered cap; this value prices the arms of a caller that brings a
+# runner of its own for an adapter the registry does not hold. test_cli_budget asserts that
+# all three agree.
 _DEFAULT_SPAWN_BUDGET_USD = 5.00
 # Bound on the verifier output persisted per trial (FATH-B14). The ledger is
 # committed, so this is the line between "diagnosable" and "a megabyte of agent
@@ -454,6 +456,9 @@ def _trial_ceiling_usd(
 ) -> float:
     """Worst-case USD for ONE trial of `scenario` on `task`: the per-spawn cap.
 
+    0.0 when the arm's adapter enforces no cap: there is no worst case to state, and a
+    price would read as a bound. The plan names such adapters on a line of their own.
+
     The plan prices one per-spawn cap per trial for every strategy; gated and reprompt
     arms make two or more spawns and can spend more, so the ceiling is the cap actually
     in force, not a bound on a trial's total. `--max-budget-usd` is PER-SPAWN, so passing a
@@ -463,7 +468,52 @@ def _trial_ceiling_usd(
     real effect visible in the plan, before the spend. The scenario and task stay in
     the signature: the plan and its tests call it per cell.
     """
-    return max_budget_usd if max_budget_usd is not None else _DEFAULT_SPAWN_BUDGET_USD
+    from fathom.adapters.registry import ADAPTERS
+
+    spec = ADAPTERS.get(scenario.adapter)
+    if spec is not None and not spec.enforces_spawn_cap:
+        return 0.0
+    if max_budget_usd is not None:
+        return max_budget_usd
+    if spec is not None and spec.default_spawn_cap_usd is not None:
+        return spec.default_spawn_cap_usd
+    return _DEFAULT_SPAWN_BUDGET_USD
+
+
+def _ceiling_text(
+    cells: Sequence[tuple[ResolvedScenario, Task]], max_budget_usd: float | None
+) -> str:
+    """The ceiling of *cells*, one trial each, and how many of them no cap bounds.
+
+    The count stands beside the figure because the sum alone would read as a bound on every
+    trial it is printed for. Nothing is added when every trial has a cap.
+    """
+    from fathom.adapters.registry import ADAPTERS
+
+    text = f"${sum(_trial_ceiling_usd(sc, task, max_budget_usd) for sc, task in cells):.2f}"
+    uncapped = sum(
+        sc.adapter in ADAPTERS and not ADAPTERS[sc.adapter].enforces_spawn_cap for sc, _ in cells
+    )
+    trials = "trial" if uncapped == 1 else "trials"
+    return f"{text} (leaves out {uncapped} {trials} without a cap)" if uncapped else text
+
+
+def _uncapped_adapter_lines(scenarios: Sequence[ResolvedScenario]) -> list[str]:
+    """One plan line per adapter of *scenarios* that enforces no per-spawn cap."""
+    from fathom.adapters.registry import ADAPTERS
+
+    def _line(name: str) -> str:
+        if ADAPTERS[name].provider_rule == "loopback-only":
+            rest = "this release runs them only against loopback providers"
+        else:
+            rest = "the dollar ceiling leaves them out"
+        return f"{name} arms: no per-spawn cap is enforced; {rest}"
+
+    return [
+        _line(name)
+        for name in dict.fromkeys(sc.adapter for sc in scenarios)
+        if name in ADAPTERS and not ADAPTERS[name].enforces_spawn_cap
+    ]
 
 
 # A (strategy, model) group needs this many completed trials before the plan quotes its own
@@ -475,6 +525,7 @@ _MIN_MODEL_ROWS = 5
 class _TrialCost:
     """What one completed trial in the ledger cost: the sum of its run rows' ``cost_usd_est``."""
 
+    adapter: str
     strategy: str
     model: str
     usd: float
@@ -511,7 +562,6 @@ def _one_more_repeat_lines(
     if not top:
         return []
     cells = [(sc, task) for sc in scenarios for task in tasks]
-    ceiling = sum(_trial_ceiling_usd(sc, task, max_budget_usd) for sc, task in cells)
     uneven = len(top) < len(cells) or len(set(top.values())) > 1
     lead = "at least one more repeat" if uneven else "one more repeat"
     note = (
@@ -520,7 +570,7 @@ def _one_more_repeat_lines(
         else ("one per arm and task")
     )
     one_more = (
-        f"{lead}: ceiling ${ceiling:.2f} for {len(cells)} trials ({note}); "
+        f"{lead}: ceiling {_ceiling_text(cells, max_budget_usd)} for {len(cells)} trials ({note}); "
         f"plan it with --repeats {max(top.values()) + 2}"
     )
     counted = (
@@ -528,6 +578,17 @@ def _one_more_repeat_lines(
         "(all repeats; the scorecard counts these)"
     )
     return [one_more, counted]
+
+
+# The adapter that ran every arm before the value of ``adapter`` was checked.
+_FIRST_ADAPTER = "claude-cli"
+
+
+def _pricing_adapter(adapter: object) -> str:
+    """The adapter whose history *adapter* belongs to: a value no adapter has ran on `claude`."""
+    from fathom.adapters.registry import ADAPTERS
+
+    return adapter if isinstance(adapter, str) and adapter in ADAPTERS else _FIRST_ADAPTER
 
 
 def _history_trial_costs(
@@ -541,9 +602,10 @@ def _history_trial_costs(
     written before the trial row that closes them; a retried key therefore costs what its
     completed attempt cost, not what an errored attempt before it spent. A trial is left
     out, never counted as free, when it has no run rows or any run row says
-    ``cost_source == "none"`` (FATH-B79: a missing cost is a gap). Strategy and model come
-    from the trial row's ``config_preimage``, or from the one of ``scenarios`` with the
-    same ``config_hash`` when the row has none; a trial that names neither is left out.
+    ``cost_source == "none"`` (FATH-B79: a missing cost is a gap). Adapter, strategy and
+    model come from the trial row's ``config_preimage``, or from the one of ``scenarios``
+    with the same ``config_hash`` when the row has none; a trial that names no strategy or
+    model is left out.
     """
     from fathom import ledgerindex
 
@@ -571,23 +633,24 @@ def _history_trial_costs(
             continue
         if any(r.get("cost_source", "reported") == "none" for r in runs):
             continue
-        strategy = model = None
+        adapter = strategy = model = None
         try:
             preimage = json.loads(row.get("config_preimage") or "{}")
         except ValueError:
             preimage = {}
         if isinstance(preimage, dict):
             strategy, model = preimage.get("strategy"), preimage.get("model")
+            adapter = preimage.get("adapter")
         if not (strategy and model) and row.get("config_hash") in by_hash:
             sc = by_hash[row["config_hash"]]
-            strategy, model = sc.strategy, sc.model
+            adapter, strategy, model = sc.adapter, sc.strategy, sc.model
         if not (strategy and model):
             continue
         try:
             usd = sum(float(r.get("cost_usd_est") or 0.0) for r in runs)
         except (TypeError, ValueError):
             continue
-        out.append(_TrialCost(str(strategy), str(model), usd))
+        out.append(_TrialCost(_pricing_adapter(adapter), str(strategy), str(model), usd))
     return out
 
 
@@ -601,15 +664,24 @@ def _expected_spend_line(
     trials like these have cost in the same ledger. It is an estimate and gates nothing.
     A planned trial is priced at the median of its (strategy, model) group when that group
     holds at least ``_MIN_MODEL_ROWS`` trials, else at its strategy's median; a planned
-    strategy with no history is named and left out of the sum.
+    strategy with no history is named and left out of the sum. Each adapter's trials are
+    priced from that adapter's history alone: a trial that cost nothing on a local model says
+    nothing about one that Claude bills.
     """
-    if not planned or not history:
+    adapters = {_pricing_adapter(sc.adapter) for sc, _task, _repeat in planned}
+    history = [h for h in history if h.adapter in adapters]
+    if not history:
         return None
-    by_strategy: dict[str, list[float]] = {}
-    by_model: dict[tuple[str, str], list[float]] = {}
+
+    def _on(adapter: str) -> str:
+        return "" if adapter == _FIRST_ADAPTER else f" on {adapter}"
+
+    # Keyed (strategy, adapter) and (strategy, model, adapter), the order they are printed in.
+    by_strategy: dict[tuple[str, str], list[float]] = {}
+    by_model: dict[tuple[str, str, str], list[float]] = {}
     for h in history:
-        by_strategy.setdefault(h.strategy, []).append(h.usd)
-        by_model.setdefault((h.strategy, h.model), []).append(h.usd)
+        by_strategy.setdefault((h.strategy, h.adapter), []).append(h.usd)
+        by_model.setdefault((h.strategy, h.model, h.adapter), []).append(h.usd)
     median_of_strategy = {k: statistics.median(v) for k, v in by_strategy.items()}
     median_of_model = {
         k: statistics.median(v) for k, v in by_model.items() if len(v) >= _MIN_MODEL_ROWS
@@ -617,33 +689,35 @@ def _expected_spend_line(
 
     total = 0.0
     priced = 0
-    unpriced: dict[str, int] = {}
-    used_strategies: set[str] = set()
-    used_models: set[tuple[str, str]] = set()
+    unpriced: dict[tuple[str, str], int] = {}
+    used_strategies: set[tuple[str, str]] = set()
+    used_models: set[tuple[str, str, str]] = set()
     for sc, _task, _repeat in planned:
-        model_key = (sc.strategy, sc.model)
+        adapter = _pricing_adapter(sc.adapter)
+        strategy_key = (sc.strategy, adapter)
+        model_key = (sc.strategy, sc.model, adapter)
         if model_key in median_of_model:
             total += median_of_model[model_key]
             used_models.add(model_key)
-        elif sc.strategy in median_of_strategy:
-            total += median_of_strategy[sc.strategy]
+        elif strategy_key in median_of_strategy:
+            total += median_of_strategy[strategy_key]
         else:
-            unpriced[sc.strategy] = unpriced.get(sc.strategy, 0) + 1
+            unpriced[strategy_key] = unpriced.get(strategy_key, 0) + 1
             continue
         priced += 1
-        used_strategies.add(sc.strategy)
+        used_strategies.add(strategy_key)
 
     parts = [
-        f"{name} ${med:.2f} n={len(by_strategy[name])}"
-        for name, med in sorted(median_of_strategy.items())
-        if name in used_strategies
+        f"{key[0]}{_on(key[1])} ${med:.2f} n={len(by_strategy[key])}"
+        for key, med in sorted(median_of_strategy.items())
+        if key in used_strategies
     ] + [
-        f"{s}/{m} ${median_of_model[(s, m)]:.2f} n={len(by_model[(s, m)])}"
-        for s, m in sorted(used_models)
+        f"{key[0]}/{key[1]}{_on(key[2])} ${median_of_model[key]:.2f} n={len(by_model[key])}"
+        for key in sorted(used_models)
     ]
     gaps = "; ".join(
-        f"no history for strategy {name} ({count} planned trials)"
-        for name, count in sorted(unpriced.items())
+        f"no history for strategy {name}{_on(adapter)} ({count} planned trials)"
+        for (name, adapter), count in sorted(unpriced.items())
     )
     if not priced:
         return f"expected: not estimated; {gaps}; an estimate, not a cap"
@@ -892,7 +966,7 @@ def run_matrix(
     num_planned = len(planned)
     # Per TRIAL: a trial is bounded by the per-spawn cap actually in force, which
     # `_trial_ceiling_usd` derives.
-    ceiling_usd = sum(_trial_ceiling_usd(sc, task, max_budget_usd) for sc, task, _ in planned)
+    ceiling = _ceiling_text([(sc, task) for sc, task, _ in planned], max_budget_usd)
 
     # --- Print plan + ceiling BEFORE any spawn (spec §10 invariant) ---
     print(
@@ -924,10 +998,11 @@ def run_matrix(
             head = ", ".join(f"{sc.name}/{task.id} r{repeat}" for sc, task, repeat in planned[:6])
             print(f"first:    {head}{', ...' if num_planned > 6 else ''}", file=_out)
     print(
-        f"planned:  {num_planned} trials ({already_done} already done)"
-        f"  ceiling: ${ceiling_usd:.2f}",
+        f"planned:  {num_planned} trials ({already_done} already done)  ceiling: {ceiling}",
         file=_out,
     )
+    for line in _uncapped_adapter_lines(resolved_scenarios):
+        print(line, file=_out)
     # What trials like these have cost in this ledger, beside the worst-case ceiling above.
     # Information only: the money rail stays on observed spend, and a printed estimate
     # changes no exit code. After the `planned:` line, never inside it, which the
@@ -1000,18 +1075,21 @@ def run_matrix(
     else:
         to_verify = [sc for sc in resolved_scenarios if _arming.needs_verification(sc)]
         probe = arming_probe
+        unprovable = None
         if probe is None and to_verify:
             # Constructed only when there is something to prove, so a matrix of
-            # plain control arms neither spawns nor imports the probe.
-            from fathom.armingprobe import RealArmingProbe
-
-            probe = RealArmingProbe(credential_store=credential_store)
-        if to_verify:
-            print(
-                f"arming: verifying {len(to_verify)} treatment arm(s) on real spawns...",
-                file=_out,
-            )
-        armed_ok, arming_report = _arming.verify_all(resolved_scenarios, probe)
+            # plain control arms builds no probe and spawns nothing.
+            probe = _AdapterArmingProbes(credential_store=credential_store)
+            unprovable = _unprovable_arms_report(to_verify)
+        if unprovable is not None:
+            armed_ok, arming_report = False, unprovable
+        else:
+            if to_verify:
+                print(
+                    f"arming: verifying {len(to_verify)} treatment arm(s) on real spawns...",
+                    file=_out,
+                )
+            armed_ok, arming_report = _arming.verify_all(resolved_scenarios, probe)
         if arming_report:
             print(arming_report, file=_out)
         if not armed_ok:
@@ -1385,6 +1463,59 @@ def _print_run_summary(
     )
 
 
+class _AdapterArmingProbes:
+    """An arming probe that hands each arm to the probe of its own adapter.
+
+    One probe per adapter, built the first time an arm needs it, so a probe that remembers
+    what it observed still does. An arm whose adapter has none gets a failed observation,
+    which the gate reports as UNKNOWN: another adapter's probe would prove nothing about it.
+    """
+
+    def __init__(self, *, credential_store: Any | None = None) -> None:
+        self._credential_store = credential_store
+        self._probes: dict[str, Any] = {}
+
+    def observe(self, scenario: ResolvedScenario) -> _arming.ArmingObservation:
+        from fathom.adapters.registry import ADAPTERS
+        from fathom.armingprobe import _empty_observation
+
+        name = scenario.adapter
+        spec = ADAPTERS.get(name)
+        if spec is None or spec.make_arming_probe is None:
+            return _empty_observation(f"adapter {name!r} has no arming probe; nothing was spawned")
+        if name not in self._probes:
+            store = self._credential_store if spec.needs_claude_seat else None
+            self._probes[name] = spec.make_arming_probe(credential_store=store)
+        return self._probes[name].observe(scenario)
+
+
+def _unprovable_arms_report(to_verify: Sequence[ResolvedScenario]) -> str | None:
+    """The failed arming report when an arm's adapter has no probe, else ``None``.
+
+    Asked before any probe runs: one such arm already fails the check, and a probe of
+    another arm is a paid spawn that could not change that. The arms left unprobed are
+    named as such, since nothing is known about them.
+    """
+    from fathom.adapters.registry import ADAPTERS
+
+    def _has_probe(scenario: ResolvedScenario) -> bool:
+        spec = ADAPTERS.get(scenario.adapter)
+        return spec is not None and spec.make_arming_probe is not None
+
+    unprovable = [sc for sc in to_verify if not _has_probe(sc)]
+    if not unprovable:
+        return None
+    _, report = _arming.verify_all(unprovable, _AdapterArmingProbes())
+    lines = [
+        f"arming: {len(unprovable)} treatment arm(s) cannot be proven armed; no probe was spawned",
+        report,
+    ]
+    others = [sc.name for sc in to_verify if _has_probe(sc)]
+    if others:
+        lines.append(f"  not probed, the check had already failed: {', '.join(others)}")
+    return "\n".join(lines)
+
+
 def _default_executor_factory(
     scenario: ResolvedScenario,
     max_budget_usd: float | None = None,
@@ -1423,61 +1554,17 @@ def _default_runner_factory(
     max_budget_usd: float | None = None,
     credential_store: Any | None = None,
 ) -> Any:
-    from fathom.adapters.claude_cli import ClaudeCliRunner
+    """The runner of *scenario*'s adapter; an unknown one raises, as an unknown strategy does.
 
-    inject = scenario.context.inject
-    if not scenario.tools.allowed:
-        # Under headless default-deny an empty allowlist leaves the agent with
-        # no tools at all — the arm is unarmed, not evaluated.
-        print(
-            f"WARNING: scenario '{scenario.name}' has an empty tools.allowed list; "
-            "under default-deny the agent cannot read or write the workspace",
-            file=sys.stderr,
-        )
-    if inject is not None and not pathlib.Path(inject).is_file():
-        # The treatment arm declares an injection file that is missing/unreadable:
-        # the spawn would carry no skill body and silently degrade to the control.
-        print(
-            f"WARNING: scenario '{scenario.name}' declares context.inject but the file is "
-            f"missing/unreadable ({inject}); the treatment arm would spawn UN-SKILLED",
-            file=sys.stderr,
-        )
-    settings_file = scenario.settings.inject
-    if settings_file is not None and not pathlib.Path(settings_file).is_file():
-        # The treatment arm declares a settings.json that is missing/unreadable:
-        # the spawn would carry no hook and silently degrade to the control.
-        print(
-            f"WARNING: scenario '{scenario.name}' declares settings.inject but the file is "
-            f"missing/unreadable ({settings_file}); the treatment arm would spawn UN-HOOKED",
-            file=sys.stderr,
-        )
-    for mount_dir in scenario.plugins.mount:
-        p = pathlib.Path(mount_dir)
-        try:
-            is_usable = p.is_dir() and any(p.iterdir())
-        except OSError:
-            is_usable = False
-        if not is_usable:
-            # The treatment arm declares a plugin dir that is missing/empty:
-            # the spawn would carry no plugin skills and silently degrade to the control.
-            print(
-                f"WARNING: scenario '{scenario.name}' declares plugins.mount dir "
-                f"'{mount_dir}' but it is missing or empty; "
-                "the treatment arm would spawn UNARMED (plugin unavailable)",
-                file=sys.stderr,
-            )
-    budget_kw = {} if max_budget_usd is None else {"default_max_budget_usd": max_budget_usd}
-    return ClaudeCliRunner(
-        allowed_tools=scenario.tools.allowed,
-        disallowed_tools=scenario.tools.disallowed,
-        append_system_prompt_file=inject,
-        plugin_dirs=scenario.plugins.mount,
-        # The declared files lie under the data root, and a path in the argv reaches the
-        # agent: each spawn gets copies of its own (ADR-0003).
-        stage_files=True,
-        settings_file=settings_file,
-        credential_store=credential_store,
-        **budget_kw,
+    ``credential_store`` holds the Claude login, so only an adapter that uses it is given it.
+    """
+    from fathom.adapters.registry import adapter_for
+
+    spec = adapter_for(scenario)
+    return spec.make_runner(
+        scenario,
+        max_budget_usd=max_budget_usd,
+        credential_store=credential_store if spec.needs_claude_seat else None,
     )
 
 
@@ -1589,10 +1676,10 @@ def _running_in(root: _home.DataRoot, args: argparse.Namespace) -> Iterator[None
     The data root, and the task, scenario and ledger directories when they are given
     outside it, are withheld from every child fathom starts (an agent spawn, a gate): a
     variable naming one by value is dropped and PATH loses the entries in one
-    (:func:`fathom.adapters.claude_cli.hidden_from_children`). Stripping by name alone
+    (:func:`fathom.adapters.isolation.hidden_from_children`). Stripping by name alone
     misses VIRTUAL_ENV and PATH when fathom runs from a virtual environment inside the
     data root."""
-    from fathom.adapters.claude_cli import hidden_from_children
+    from fathom.adapters.isolation import hidden_from_children
 
     here = pathlib.Path.cwd()
     _anchor_paths(args, here=here, root=root.path)
@@ -1852,6 +1939,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 f"known: {', '.join(sorted(KNOWN_STRATEGIES))}",
                 file=sys.stderr,
             )
+    # An adapter that cannot run an arm as declared is refused at the same point, for the
+    # same reason: the arm would score something other than what its file says.
+    if _refuse_unrunnable_arms(resolved_scenarios) or bad:
         return 1
 
     # Two spellings reach the same per-spawn cap. argparse cannot tell which the operator
@@ -1886,8 +1976,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
     # rather than inside `run_matrix` because it is a precondition of the INVOCATION,
     # not of the measurement: run_matrix's own gates (bank validity, arming) are about
     # whether the numbers would mean anything, and this one is about whether there
-    # will be numbers. A dry run plans and spawns nothing, so it is exempt.
-    if not args.dry_run and not args.skip_credential_check:
+    # will be numbers. A dry run plans and spawns nothing, so it is exempt, and so is a
+    # matrix with no arm that spends the Claude seat.
+    from fathom.adapters.registry import adapter_for
+
+    needs_claude_seat = any(adapter_for(sc).needs_claude_seat for sc in resolved_scenarios)
+    if needs_claude_seat and not args.dry_run and not args.skip_credential_check:
         from fathom.smoke import (
             assert_access_token_unexpired,
             assert_credential_live,
@@ -1917,13 +2011,23 @@ def _cmd_run(args: argparse.Namespace) -> int:
             return EXIT_CREDENTIAL
         print(f"credential: {credential.detail}", file=sys.stderr)
 
+    # The other adapters' own pre-flights, each given its own arms, dry runs exempt too.
+    if not args.dry_run:
+        problems = _adapter_preflight_problems(resolved_scenarios)
+        if problems:
+            for problem in problems:
+                print(f"error: {problem}", file=sys.stderr)
+            return 1
+
     def _go(run_lock: Any | None) -> int:
         # The run's carried credential (FATH-B55): every spawn copies its credential from
         # it and hands a refreshed one back, so the spawn after a refresh does not start
         # from a refresh token the server has already rotated. It copies nothing until the
         # first spawn and is removed when the run ends. A dry run spawns nothing. However
         # the run ends, the newest pair is handed back to the seat's own file first (T53b),
-        # under the guard in `write_back_to_seat`.
+        # under the guard in `write_back_to_seat`. A matrix with no Claude arm has none.
+        if not needs_claude_seat:
+            return _matrix(None, run_lock)
         from fathom.credentials import CredentialStore
 
         with CredentialStore() as store:
@@ -2079,6 +2183,33 @@ def _refuse_unloadable_scenarios(failures: list[tuple[str, str]]) -> None:
     )
 
 
+def _refuse_unrunnable_arms(scenarios: Sequence[ResolvedScenario]) -> bool:
+    """Print one error per arm no adapter can run as declared; True when there was one.
+
+    An arm with an unknown ``adapter``, or with a table its adapter does not support, would
+    be scored as something other than what its file declares; one with a tool rule that is
+    not a string could not be spawned at all.
+    """
+    from fathom.adapters.registry import refusal
+
+    refusals = [text for text in map(refusal, scenarios) if text is not None]
+    for text in refusals:
+        print(f"error: {text}", file=sys.stderr)
+    return bool(refusals)
+
+
+def _adapter_preflight_problems(scenarios: Sequence[ResolvedScenario]) -> list[str]:
+    """What each planned adapter's own pre-flight finds wrong with that adapter's arms."""
+    from fathom.adapters.registry import ADAPTERS
+
+    problems: list[str] = []
+    for name in dict.fromkeys(sc.adapter for sc in scenarios):
+        preflight = ADAPTERS[name].preflight
+        if preflight is not None:
+            problems += preflight([sc for sc in scenarios if sc.adapter == name]) or ()
+    return problems
+
+
 def _warn_unloadable_scenarios(failures: list[tuple[str, str]]) -> None:
     """`validate` skips a scenario file that does not load, and says `run` will not."""
     for name, error in failures:
@@ -2149,8 +2280,6 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 def _cmd_verify_arming(args: argparse.Namespace) -> int:
     """Prove every declaring arm in a scenarios dir is armed, on real spawns."""
-    from fathom.armingprobe import RealArmingProbe
-
     scenarios_dir = args.scenarios_dir if args.scenarios_dir is not None else SCENARIOS_DIR
     scenarios, load_failures = _load_resolved_scenarios(scenarios_dir)
     if load_failures:
@@ -2161,6 +2290,8 @@ def _cmd_verify_arming(args: argparse.Namespace) -> int:
             f"error: no scenarios found in {scenarios_dir}{_path_hint(args, 'scenarios_dir')}",
             file=sys.stderr,
         )
+        return 1
+    if _refuse_unrunnable_arms(scenarios):
         return 1
 
     declaring = [sc for sc in scenarios if _arming.needs_verification(sc)]
@@ -2174,9 +2305,22 @@ def _cmd_verify_arming(args: argparse.Namespace) -> int:
     if not declaring:
         return EXIT_OK
 
-    print("\nspawning one cheap probe per declaring arm...\n")
-    ok, report = _arming.verify_all(scenarios, RealArmingProbe())
-    print(report)
+    unprovable = _unprovable_arms_report(declaring)
+    # A refusal an adapter knows without a spawn fails the check whatever a probe would say, so
+    # it is asked before any probe: one of another adapter's arm can be paid.
+    refused = [] if unprovable is not None else _adapter_preflight_problems(declaring)
+    if unprovable is not None:
+        ok = False
+        print(f"\n{unprovable}")
+    elif refused:
+        ok = False
+        print("\narming: no probe was spawned; arming is UNKNOWN")
+        for problem in refused:
+            print(f"  {problem}")
+    else:
+        print("\nspawning one cheap probe per declaring arm...\n")
+        ok, report = _arming.verify_all(scenarios, _AdapterArmingProbes())
+        print(report)
     print("\nARMING RESULT:", "ALL VERIFIED" if ok else "SOME ARMS ARE NOT ARMED")
     return EXIT_OK if ok else EXIT_UNARMED
 

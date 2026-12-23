@@ -185,7 +185,9 @@ After a run, keep the data root's derived records current:
 ## Cost, and when not to run
 
 - The plan's ceiling is **planned trials × the per-spawn cap in force**
-  (`--max-spawn-usd` if given, else $5). It is a worst case, not an estimate.
+  (`--max-spawn-usd` if given, else $5). It is a worst case, not an estimate. Arms whose adapter
+  enforces no cap (`opencode-cli`) are left out of it: the plan says beside the figure how many
+  trials that is, and names the adapter on a line of its own.
 - **The `expected:` line** under the plan's `planned:` line is the estimate: what a trial
   of the same strategy has cost in this bank's own ledger. It is the median over completed
   trials (a trial's cost is the sum of its run rows), per strategy and, where a model has

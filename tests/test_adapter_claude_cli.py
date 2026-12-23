@@ -7,6 +7,7 @@ No real spawns: the subprocess boundary is injected as a stub everywhere
 (real-spawn isolation is the smoke gate's job, spec §11).
 """
 
+import contextlib
 import json
 import os
 import subprocess
@@ -20,6 +21,8 @@ from unittest import mock
 
 # Allow `python tests/test_adapter_claude_cli.py` from the project root.
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+
+from held_child import HeldChild, first_wait_ends
 
 from fathom.adapters import claude_cli
 from fathom.adapters.base import ExitStatus, Runner, RunRecord
@@ -1108,42 +1111,27 @@ class TestSubprocessSpawnKillsTree(unittest.TestCase):
     """
 
     def test_timeout_kills_grandchild(self):
-        import time
+        from fathom.adapters.claude_cli import _subprocess_spawn
 
-        from fathom.adapters.claude_cli import _subprocess_spawn, pid_alive, terminate_process_tree
-
-        work = Path(tempfile.mkdtemp(prefix="fathom-adapter-tree-"))
-        child_pidfile = work / "child.pid"
-        try:
-            parent_src = (
-                "import subprocess, sys, time\n"
-                "cpf = sys.argv[1]\n"
-                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
-                "with open(cpf, 'w') as f:\n"
-                "    f.write(str(child.pid))\n"
-                "    f.flush()\n"
-                "time.sleep(120)\n"
-            )
-            with self.assertRaises(subprocess.TimeoutExpired):
+        # The parent stands in for the CLI, the held child for a tool it runs.
+        parent_src = "import subprocess, sys; subprocess.Popen(sys.argv[1:]).wait()"
+        with (
+            contextlib.closing(HeldChild()) as tool,
+            tempfile.TemporaryDirectory(prefix="fathom-adapter-tree-") as work,
+        ):
+            with (
+                first_wait_ends(tool, subprocess.TimeoutExpired) as asked,
+                self.assertRaises(subprocess.TimeoutExpired),
+            ):
                 _subprocess_spawn(
-                    [sys.executable, "-c", parent_src, str(child_pidfile)],
+                    [sys.executable, "-c", parent_src, *tool.argv],
                     input="",
-                    timeout=3,
+                    timeout=123,
                     env=os.environ.copy(),
-                    cwd=str(work),
+                    cwd=work,
                 )
-            self.assertTrue(child_pidfile.exists(), "grandchild never recorded its pid")
-            child_pid = int(child_pidfile.read_text().strip())
-            deadline = time.monotonic() + 5.0
-            while pid_alive(child_pid) and time.monotonic() < deadline:
-                time.sleep(0.1)
-            self.assertFalse(pid_alive(child_pid), "grandchild (tool stand-in) was orphaned")
-        finally:
-            if child_pidfile.exists():
-                cpid = int(child_pidfile.read_text().strip())
-                if pid_alive(cpid):
-                    terminate_process_tree(cpid)
-            cleanup_dir(str(work))
+            self.assertTrue(tool.stopped(), "grandchild (tool stand-in) was orphaned")
+        self.assertEqual(asked, [123])
 
 
 class TestRunShellBounded(unittest.TestCase):
@@ -1158,34 +1146,10 @@ class TestRunShellBounded(unittest.TestCase):
     def setUp(self):
         self.work = Path(tempfile.mkdtemp(prefix="fathom-shell-tree-"))
         self.addCleanup(cleanup_dir, str(self.work))
-        self.pidfile = self.work / "child.pid"
-        self.addCleanup(self._stop_leftover)
-        # A child that records its pid and then outlives any timeout here; `&& echo`
-        # keeps a POSIX shell from replacing itself with the child.
-        self.cmd = (
-            f'"{sys.executable}" -c "import os, sys, time; '
-            f"open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)\" "
-            f'"{self.pidfile}" && echo done'
-        )
-
-    def _stop_leftover(self):
-        from fathom.adapters.claude_cli import pid_alive, terminate_process_tree
-
-        if self.pidfile.exists():
-            text = self.pidfile.read_text().strip()
-            if text and pid_alive(int(text)):
-                terminate_process_tree(int(text))
-
-    def _child_gone(self, within: float = 5.0) -> bool:
-        import time
-
-        from fathom.adapters.claude_cli import pid_alive
-
-        text = self.pidfile.read_text().strip()
-        deadline = time.monotonic() + within
-        while pid_alive(int(text)) and time.monotonic() < deadline:
-            time.sleep(0.1)
-        return not pid_alive(int(text))
+        self.child = HeldChild()
+        self.addCleanup(self.child.close)
+        # `&& echo` keeps a POSIX shell from replacing itself with the child.
+        self.cmd = f"{self.child.shell_command} && echo done"
 
     def test_a_finished_command_returns_its_code_and_output(self):
         from fathom.adapters.claude_cli import run_shell_bounded
@@ -1199,48 +1163,29 @@ class TestRunShellBounded(unittest.TestCase):
         self.assertEqual(proc.returncode, 3)
         self.assertIn("42", proc.stdout)
 
-    def test_a_timeout_stops_the_tree_and_returns_promptly(self):
-        import time
-
+    def test_a_timeout_stops_the_tree_and_does_not_wait_for_it(self):
+        # The child never finishes by itself: a caller that waited for it would come back
+        # only once the guard had let it go, and then nothing had stopped it.
         from fathom.adapters.claude_cli import run_shell_bounded
 
-        start = time.monotonic()
-        with self.assertRaises(subprocess.TimeoutExpired):
-            run_shell_bounded(self.cmd, cwd=self.work, env=os.environ, timeout=2)
-        elapsed = time.monotonic() - start
-        self.assertLess(elapsed, 15, "the caller waited for the child")
-        self.assertTrue(self.pidfile.exists(), "the child never started")
-        self.assertTrue(self._child_gone(), "the shell's child outlived the timeout")
+        with (
+            first_wait_ends(self.child, subprocess.TimeoutExpired) as asked,
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            run_shell_bounded(self.cmd, cwd=self.work, env=os.environ, timeout=123)
+        self.assertEqual(asked, [123])
+        self.assertTrue(self.child.stopped(), "the shell's child outlived the timeout")
 
     def test_an_interruption_stops_the_tree_too(self):
         # Ctrl+C in fathom's console: the command's tree must not run on unattended.
-        import time
-
         from fathom.adapters.claude_cli import run_shell_bounded
 
-        pidfile = self.pidfile
-        real_communicate = subprocess.Popen.communicate
-        calls: list[int] = []
-
-        def interrupted(self_, *args, **kwargs):
-            # Only the gate's own wait is interrupted; stopping the tree runs taskkill
-            # through subprocess as well, and that must work.
-            calls.append(1)
-            if len(calls) > 1:
-                return real_communicate(self_, *args, **kwargs)
-            deadline = time.monotonic() + 20
-            while not (pidfile.exists() and pidfile.read_text().strip()):
-                if time.monotonic() > deadline:
-                    break
-                time.sleep(0.05)
-            raise KeyboardInterrupt
-
         with (
-            mock.patch.object(subprocess.Popen, "communicate", interrupted),
+            first_wait_ends(self.child, lambda _args, _timeout: KeyboardInterrupt()),
             self.assertRaises(KeyboardInterrupt),
         ):
             run_shell_bounded(self.cmd, cwd=self.work, env=os.environ, timeout=60)
-        self.assertTrue(self._child_gone(), "the shell's child outlived the interruption")
+        self.assertTrue(self.child.stopped(), "the shell's child outlived the interruption")
 
 
 if __name__ == "__main__":
