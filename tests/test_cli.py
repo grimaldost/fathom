@@ -1394,8 +1394,14 @@ class ArmingGateTests(unittest.TestCase):
         return code, executor
 
     def test_an_opencode_arm_passes_the_gate_and_stays_out_of_the_ceiling(self) -> None:
+        from unittest import mock
+
         from fathom.cli import EXIT_UNARMED
 
+        # The run loop leaves the stream folder of its last arm in the environment.
+        environ = mock.patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
         note = Path(self._tmp) / "note.md"
         note.write_text("a note\n", encoding="utf-8")
         opencode = _make_scenario(
