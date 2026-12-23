@@ -77,8 +77,8 @@ def _registered(*specs: registry.AdapterSpec):
 
 
 class TestRegistry(unittest.TestCase):
-    def test_the_claude_adapter_is_the_only_one_known(self):
-        self.assertEqual(set(registry.KNOWN_ADAPTERS), {"claude-cli"})
+    def test_the_known_adapters(self):
+        self.assertEqual(set(registry.KNOWN_ADAPTERS), {"claude-cli", "opencode-cli"})
 
     def test_what_the_claude_adapter_declares(self):
         spec = registry.ADAPTERS["claude-cli"]
@@ -143,7 +143,9 @@ class TestRefusal(unittest.TestCase):
 
     def test_an_unknown_adapter_is_refused_by_arm_value_and_known_ones(self):
         text = registry.refusal(_arm(name="typo", adapter="nope"))
-        self.assertEqual(text, "scenario 'typo' has unknown adapter 'nope'; known: claude-cli")
+        self.assertEqual(
+            text, "scenario 'typo' has unknown adapter 'nope'; known: claude-cli, opencode-cli"
+        )
 
     def test_each_table_the_adapter_does_not_support_is_refused(self):
         self.assertEqual(set(DECLARING), set(registry.SCENARIO_TABLES))
@@ -160,6 +162,15 @@ class TestRefusal(unittest.TestCase):
                 self.assertIn(f"supported: {', '.join(sorted(others))}", text)
                 with _registered(_spec(supports=frozenset({table}))):
                     self.assertIsNone(registry.refusal(arm))
+
+    def test_an_adapters_own_reason_is_given_once_its_tables_are_fine(self):
+        spec = _spec(supports=frozenset({"env"}), arm_refusal=lambda sc: f"{sc.name}: no such tool")
+        with _registered(spec):
+            self.assertEqual(registry.refusal(_arm(adapter="other-cli")), "arm: no such tool")
+            text = registry.refusal(_arm(adapter="other-cli", **DECLARING["context"]))
+            self.assertIn("declares context", text or "")
+        with _registered(_spec(arm_refusal=lambda sc: None)):
+            self.assertIsNone(registry.refusal(_arm(adapter="other-cli")))
 
     def test_a_disallowed_specifier_counts_and_a_plain_tool_name_does_not(self):
         disallowed = ToolsConfig(source="none", allowed=("Read",), disallowed=("Bash(rm:*)",))
