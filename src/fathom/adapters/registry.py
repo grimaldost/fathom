@@ -20,6 +20,7 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 from fathom.adapters.claude_cli import make_claude_runner
+from fathom.adapters.opencode_arming import OpencodeArmingProbe
 from fathom.adapters.opencode_cli import arm_refusal, make_opencode_runner, opencode_preflight
 from fathom.armingprobe import RealArmingProbe
 from fathom.smoke import RealProbes
@@ -93,6 +94,7 @@ ADAPTERS: dict[str, AdapterSpec] = {
         default_spawn_cap_usd=None,
         needs_claude_seat=False,
         preflight=opencode_preflight,
+        make_arming_probe=OpencodeArmingProbe,
         provider_rule="loopback-only",
         arm_refusal=arm_refusal,
     ),

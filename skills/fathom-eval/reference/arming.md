@@ -108,8 +108,14 @@ model served from this machine. `FATHOM_OPENCODE_PROVIDERS` names the JSON file 
 providers, and `model` is one of its models as `provider/model`. `effort` is sent as the model's
 variant; `"default"` sends none. The tool lists take `read`, `edit` (which includes writing
 files), `websearch`, `webfetch`, `grep`, `glob` and `shell`. The agent sees only a short list of
-the host's variables; what else it needs goes in `[env]`. The rest of this section describes
-`claude-cli` arms.
+the host's variables; what else it needs goes in `[env]`. The treatments it can carry are
+`[context]` and `[env]`. The arming check makes one call to the arm's own model and proves both by
+the configuration that call was given; opencode announces nothing at its start, so the check does
+not show what the model received. It fails an `[env]` template that reads a `${NAME}`, other than
+`${workspace}`, that the call's environment does not hold. A probe that is refused or fails leaves
+the arm unproven (exit 11), and `verify-arming` probes no arm when an opencode pre-flight already
+refuses one. No per-spawn cap is enforced, and the plan's ceiling leaves these arms out and says
+so. The rest of this section describes `claude-cli` arms.
 
 ### Tools and default-deny
 

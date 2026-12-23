@@ -20,8 +20,9 @@ versions are not part of this repository's history. Tags start at 0.8.0.
   support is refused in the same way, and so is one with a tool rule that is not a string, which
   used to end in a traceback when the arm ran. The credential check and the run's carried credential are
   skipped when no planned arm uses the Claude login; the plan's dollar ceiling leaves out the arms
-  of an adapter that enforces no per-spawn cap and names that adapter on a line of its own; and a
-  treatment arm whose adapter has no arming probe fails the arming check before any other arm is
+  of an adapter that enforces no per-spawn cap, says beside the figure how many trials that is, and
+  names that adapter on a line of its own; the plan's `expected:` line prices each arm from the
+  trials of its own adapter; and a treatment arm whose adapter has no arming probe fails the arming check before any other arm is
   probed. Only an adapter that uses the Claude login is handed the carried credential. Nothing
   changes for `claude-cli` arms: their command lines, environment, plan output and `config_hash`
   are the same.
@@ -60,8 +61,12 @@ versions are not part of this repository's history. Tags start at 0.8.0.
   `.opencode`, `.agents`) lies in the workspace, in a folder above it or in the machine's own
   opencode folder. A model server that does not answer is an infrastructure error. No per-spawn
   cap is enforced, and `cost_source` is `configured` when opencode priced the tokens from the
-  prices in the providers file. An arm with a `[context]` cannot be proven armed yet, so it needs
-  `--skip-arming-check`.
+  prices in the providers file. The arming check makes one call to the arm's own model, as a trial
+  does, and proves a `[context]` or `[env]` treatment by the configuration that call was given: it
+  shows what opencode was configured with, not what the model received. It fails an `[env]`
+  template that reads a variable the call's environment does not hold. A probe that is refused or
+  fails leaves the arm unproven, and the run stops; `verify-arming` probes no arm when an opencode
+  pre-flight already refuses one.
 - What an opencode run consumed is read from the database in its private home, once its last process
   has ended: tokens and cost summed over every session of the call, those of earlier attempts, child
   sessions and forks included, and the turns, `model_id`, `models_seen` and `cli_version` of the

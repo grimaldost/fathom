@@ -8,6 +8,7 @@ All executors/runners/stage/verifier are stubbed — no real spawns.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import io
 import json
 import os
@@ -1391,6 +1392,62 @@ class ArmingGateTests(unittest.TestCase):
             **kw,
         )
         return code, executor
+
+    def test_an_opencode_arm_passes_the_gate_and_stays_out_of_the_ceiling(self) -> None:
+        from unittest import mock
+
+        from fathom.cli import EXIT_UNARMED
+
+        # The run loop leaves the stream folder of its last arm in the environment.
+        environ = mock.patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        note = Path(self._tmp) / "note.md"
+        note.write_text("a note\n", encoding="utf-8")
+        opencode = _make_scenario(
+            "nudge",
+            config_hash="b" * 64,
+            adapter="opencode-cli",
+            context=ContextConfig(inject=str(note)),
+        )
+        seen = {
+            "source": "config",
+            "init_present": False,
+            "spawn_env": {"OPENCODE_CONFIG_CONTENT": "{}"},
+            "config_dir_files": ("opencode.json",),
+            "context_path": "note.md",
+        }
+        for sha, expected in (
+            (hashlib.sha256(note.read_bytes()).hexdigest(), EXIT_OK),
+            ("0" * 64, EXIT_UNARMED),
+        ):
+            out, executor = io.StringIO(), StubExecutor()
+            with self.subTest(exit_code=expected):
+                code = run_matrix(
+                    self.bank,
+                    [_make_scenario("bare"), opencode],
+                    1,
+                    executor_factory=lambda sc, executor=executor: executor,
+                    runner_factory=lambda sc: StubRunner(),
+                    stage_task_fn=_stub_stage,
+                    verifier_fn=_stub_verifier,
+                    skip_bank_validation=True,
+                    ledger_dir=self.ledger_dir,
+                    arming_probe=self._Probe(self._obs(context_sha=sha, **seen)),
+                    dry_run=False,
+                    out=out,
+                )
+                text = out.getvalue()
+                self.assertEqual(code, expected, text)
+                self.assertIn(
+                    "opencode-cli arms: no per-spawn cap is enforced; this release runs them only "
+                    "against loopback providers\n",
+                    text,
+                )
+                if expected == EXIT_OK:
+                    self.assertIn("ceiling: $5.00 (leaves out 1 trial without a cap)\n", text)
+                    self.assertIn("arming: all declared treatments verified", text)
+                    shutil.rmtree(self.ledger_dir)
 
     def test_an_unarmed_treatment_arm_blocks_the_matrix(self) -> None:
         from fathom.cli import EXIT_UNARMED
