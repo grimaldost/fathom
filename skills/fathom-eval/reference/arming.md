@@ -111,9 +111,11 @@ files), `websearch`, `webfetch`, `grep`, `glob` and `shell`. The agent sees only
 the host's variables; what else it needs goes in `[env]`. The treatments it can carry are
 `[context]` and `[env]`. The arming check makes one call to the arm's own model and proves both by
 the configuration that call was given; opencode announces nothing at its start, so the check does
-not show what the model received. A probe that is refused or fails leaves the arm unproven (exit
-11). No per-spawn cap is enforced, and the plan's ceiling leaves these arms out and says so. The
-rest of this section describes `claude-cli` arms.
+not show what the model received. It fails an `[env]` template that reads a `${NAME}`, other than
+`${workspace}`, that the call's environment does not hold. A probe that is refused or fails leaves
+the arm unproven (exit 11), and `verify-arming` probes no arm when an opencode pre-flight already
+refuses one. No per-spawn cap is enforced, and the plan's ceiling leaves these arms out and says
+so. The rest of this section describes `claude-cli` arms.
 
 ### Tools and default-deny
 

@@ -9,9 +9,9 @@ and ``env``) and fails the others. It proves the configuration, not what the mod
 
 The call goes through :class:`~fathom.adapters.opencode_cli.OpencodeCliRunner`, so it has the
 private home, the environment, the check of the executable's version and every refusal a trial
-has. That matters most for ``fathom verify-arming``, which makes no pre-flight. The arm's own
-model answers it, since the variants and models of an arm are part of what must work; providers
-are held to this machine, so it costs nothing.
+has, whether or not a pre-flight ran before it. The arm's own model answers it, since the variants
+and models of an arm are part of what must work; providers are held to this machine, so it costs
+nothing.
 
 Stdlib only; the subprocess boundary is injectable.
 """
@@ -54,6 +54,21 @@ def _instructions_path(env: Mapping[str, str]) -> str | None:
     return None
 
 
+def _names_before_env(env: Mapping[str, str]) -> tuple[str, ...]:
+    """The names the environment of the call with *env* held before the arm's ``[env]``.
+
+    Its templates read those only, and *env* holds ``[env]``'s own names too. Made again by the
+    runner's own functions, from the same providers file and for the same private home.
+    """
+    providers = opencode_cli.load_providers(os.environ.get(opencode_cli.PROVIDERS_VAR))
+    before = opencode_cli.make_opencode_env(
+        opencode_cli.PrivateHome(Path(env["OPENCODE_CONFIG_DIR"]).parent),
+        config={},
+        provider_variables=opencode_cli._provider_variables(providers),
+    )
+    return tuple(before)
+
+
 class OpencodeArmingProbe:
     """Makes one call per scenario; the result is kept per ``config_hash``, as the Claude probe's.
 
@@ -92,6 +107,7 @@ class OpencodeArmingProbe:
                 seen.update(
                     argv=tuple(str(a) for a in argv),
                     spawn_env=dict(env),
+                    env_names_before=_names_before_env(env),
                     config_dir_files=tuple(sorted(os.listdir(env["OPENCODE_CONFIG_DIR"]))),
                     context_path=context_path,
                     context_sha=file_sha256(context_path) if context_path else None,

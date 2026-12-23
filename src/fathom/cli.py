@@ -494,7 +494,8 @@ def _ceiling_text(
     uncapped = sum(
         sc.adapter in ADAPTERS and not ADAPTERS[sc.adapter].enforces_spawn_cap for sc, _ in cells
     )
-    return f"{text} (leaves out {uncapped} trials without a cap)" if uncapped else text
+    trials = "trial" if uncapped == 1 else "trials"
+    return f"{text} (leaves out {uncapped} {trials} without a cap)" if uncapped else text
 
 
 def _uncapped_adapter_lines(scenarios: Sequence[ResolvedScenario]) -> list[str]:
@@ -2305,9 +2306,17 @@ def _cmd_verify_arming(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     unprovable = _unprovable_arms_report(declaring)
+    # A refusal an adapter knows without a spawn fails the check whatever a probe would say, so
+    # it is asked before any probe: one of another adapter's arm can be paid.
+    refused = [] if unprovable is not None else _adapter_preflight_problems(declaring)
     if unprovable is not None:
         ok = False
         print(f"\n{unprovable}")
+    elif refused:
+        ok = False
+        print("\narming: no probe was spawned; arming is UNKNOWN")
+        for problem in refused:
+            print(f"  {problem}")
     else:
         print("\nspawning one cheap probe per declaring arm...\n")
         ok, report = _arming.verify_all(scenarios, _AdapterArmingProbes())

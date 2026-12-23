@@ -9,9 +9,11 @@ Stdlib-only (`python tests/test_opencode_arming.py` runs without uv).
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -38,6 +40,7 @@ from fathom import arming
 from fathom.adapters import opencode_cli, registry
 from fathom.adapters.opencode_arming import OpencodeArmingProbe
 from fathom.adapters.opencode_cli import OpencodeCliRunner
+from fathom.armingprobe import _empty_observation
 from fathom.cli import EXIT_UNARMED, main
 from fathom.scenario import ContextConfig, EnvConfig, LimitsOverride, ResolvedScenario
 
@@ -167,6 +170,60 @@ class TestObservation(ProbeCase):
         self.assertEqual(len(spawn.calls), 1)
         probe.observe(self.context_arm(config_hash="b" * 64))
         self.assertEqual(len(spawn.calls), 2)
+
+
+class TestTemplateNames(ProbeCase):
+    """A `${NAME}` the call's environment does not hold substitutes nothing: not armed."""
+
+    def env_check(self, *pairs: tuple[str, str]) -> arming.ArmingCheck:
+        scenario = arm(name="env", env=EnvConfig(vars=pairs))
+        (check,) = arming.verify_arming(scenario, self.observe(RecordingSpawn(), scenario))
+        self.assertEqual(check.axis, "env")
+        return check
+
+    def assert_not_held(self, check: arming.ArmingCheck, *names: str) -> None:
+        self.assertIs(check.ok, False, check.detail)
+        self.assertIn(f"NOT_IN_CALL={list(names)}", check.detail)
+        self.assertIn("an opencode arm sees only the listed host variables", check.detail)
+
+    def test_a_host_variable_the_call_is_not_given_is_not_armed(self):
+        # Under another name, and under its own: [env] then puts the name in the environment,
+        # after the template has read nothing from it.
+        for host in ("C:/tools", None):
+            for key in ("TOOLS", "MY_TOOLS"):
+                with self.subTest(host=host, key=key), mock.patch.dict(os.environ):
+                    os.environ.pop("MY_TOOLS", None)
+                    if host is not None:
+                        os.environ["MY_TOOLS"] = host
+                    self.assert_not_held(self.env_check((key, "${MY_TOOLS}/bin")), "MY_TOOLS")
+
+    def test_a_name_that_only_another_entry_sets_is_not_held(self):
+        self.assert_not_held(self.env_check(("A", "x"), ("B", "${A}/y")), "A")
+
+    def test_a_name_on_the_allow_list_is_held_only_when_the_host_has_it(self):
+        self.patch_env(TZ="UTC")
+        self.assertIs(self.env_check(("ZONE", "${TZ}")).ok, True)
+        self.assertIs(self.env_check(("TZ", "${TZ}")).ok, True)
+        prepended = os.pathsep.join(("/tools", "${PATH}"))
+        self.assertIs(self.env_check(("PATH", prepended)).ok, True)
+        os.environ.pop("TZ")
+        self.assert_not_held(self.env_check(("TZ", "x/${TZ}")), "TZ")
+
+    def test_what_fathom_and_the_providers_file_give_the_call_is_held(self):
+        for pair in (
+            ("TOOLS", "${USERPROFILE}/bin"),
+            ("TOOLS", "${workspace}/bin"),
+            ("KEY_AGAIN", "${STUB_API_KEY}"),
+            ("STUB_API_KEY", "${STUB_API_KEY}"),
+        ):
+            with self.subTest(pair=pair):
+                check = self.env_check(pair)
+                self.assertIs(check.ok, True, check.detail)
+
+    def test_of_two_names_only_the_missing_one_is_named(self):
+        os.environ.pop("MY_TOOLS", None)
+        check = self.env_check(("TOOLS", "${USERPROFILE}/${MY_TOOLS}"))
+        self.assert_not_held(check, "MY_TOOLS")
 
 
 class TestNotArmed(ProbeCase):
@@ -315,13 +372,94 @@ class TestCommandLine(ProbeCase):
                 self.assertEqual(len(spawn.calls), 1)
         self.assertFalse((self.data / "ledger" / "b.jsonl").exists())
 
-    def test_verify_arming_holds_the_loopback_rule_with_no_preflight(self):
+    def test_verify_arming_holds_the_loopback_rule(self):
         self.write_providers({"stub": provider("https://api.example.com/v1")})
         spawn = RecordingSpawn()
         code, text = self._call(spawn, "verify-arming")
         self.assertEqual(code, EXIT_UNARMED, text)
         self.assertIn("https://api.example.com/v1", text)
         self.assertEqual((spawn.versions, spawn.calls), ([], []))
+
+    def _claude_arm(self, name: str) -> None:
+        (self.data / "scenarios" / f"{name}.toml").write_text(
+            f'name = "{name}"\nadapter = "claude-cli"\nmodel = "m"\n'
+            'strategy = "single-session"\neffort = "low"\n'
+            '[tools]\nsource = "none"\nallowed = ["Read"]\n'
+            '[context]\ninject = "note.md"\n',
+            encoding="utf-8",
+        )
+
+    def _fake_claude_probe(self) -> list[str]:
+        """The arms the Claude probe was asked about; nothing is spawned for any of them."""
+        seen: list[str] = []
+
+        class _Probe:
+            def observe(self, scenario):
+                seen.append(scenario.name)
+                return _empty_observation("a fake Claude probe")
+
+        spec = dataclasses.replace(
+            registry.ADAPTERS["claude-cli"], make_arming_probe=lambda **_: _Probe()
+        )
+        self.patch(mock.patch.dict(registry.ADAPTERS, {"claude-cli": spec}))
+        return seen
+
+    def test_verify_arming_probes_nothing_when_an_opencode_refusal_is_certain(self):
+        seen = self._fake_claude_probe()
+        nudge = self.data / "scenarios" / "nudge.toml"
+        declared = nudge.read_text(encoding="utf-8")
+        missing = str(self.root / "no-such-opencode")
+        cases = {
+            "no providers file": ({"FATHOM_OPENCODE_PROVIDERS": ""}, "stub", "is not set"),
+            "a missing executable": ({"FATHOM_OPENCODE_BINARY": missing}, "stub", "is not a file"),
+            "an arm no provider declares": ({}, "other", "names provider 'other'"),
+        }
+        # The arms are read in the order of their file names.
+        for claude in ("a-claude", "z-claude"):
+            self._claude_arm(claude)
+            for case, (env, model, expected) in cases.items():
+                nudge.write_text(declared.replace('"stub/', f'"{model}/'), encoding="utf-8")
+                seen.clear()
+                spawn = RecordingSpawn()
+                with self.subTest(case=case, claude=claude), mock.patch.dict(os.environ, env):
+                    code, text = self._call(spawn, "verify-arming")
+                    self.assertEqual(code, EXIT_UNARMED, text)
+                    self.assertIn("no probe was spawned; arming is UNKNOWN", text)
+                    self.assertIn(expected, text)
+                    self.assertEqual((seen, spawn.versions, spawn.calls), ([], [], []))
+            (self.data / "scenarios" / f"{claude}.toml").unlink()
+
+    def test_verify_arming_probes_both_adapters_when_nothing_is_refused(self):
+        seen = self._fake_claude_probe()
+        self._claude_arm("a-claude")
+        spawn = RecordingSpawn()
+        code, text = self._call(spawn, "verify-arming")
+        self.assertEqual(code, EXIT_UNARMED, "the fake Claude probe arms nothing: " + text)
+        self.assertEqual((seen, len(spawn.calls)), (["a-claude"], 1))
+        self.assertNotIn("no probe was spawned", text)
+
+    def test_verify_arming_of_claude_arms_alone_says_what_it_said(self):
+        seen = self._fake_claude_probe()
+        (self.data / "scenarios" / "nudge.toml").unlink()
+        self._claude_arm("z-claude")
+        self._claude_arm("a-claude")
+        code, text = self._call(RecordingSpawn(), "verify-arming")
+        self.assertEqual(code, EXIT_UNARMED, text)
+        self.assertEqual(seen, ["a-claude", "z-claude"])
+        first, rest = text.split("\n", 1)
+        self.assertTrue(first.startswith("verify-arming: 2 arm(s) in "), first)
+        failed = (
+            "    [FAIL] (probe) arming probe spawn completed\n"
+            "           probe spawn failed: a fake Claude probe \u2014 arming is UNKNOWN, "
+            "which is not the same as armed\n"
+        )
+        self.assertEqual(
+            rest,
+            "  a-claude: context\n  z-claude: context\n"
+            "\nspawning one cheap probe per declaring arm...\n\n"
+            f"  a-claude:\n{failed}  z-claude:\n{failed}"
+            "\nARMING RESULT: SOME ARMS ARE NOT ARMED\n",
+        )
 
 
 if __name__ == "__main__":

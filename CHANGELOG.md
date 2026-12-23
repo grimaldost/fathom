@@ -63,8 +63,10 @@ versions are not part of this repository's history. Tags start at 0.8.0.
   cap is enforced, and `cost_source` is `configured` when opencode priced the tokens from the
   prices in the providers file. The arming check makes one call to the arm's own model, as a trial
   does, and proves a `[context]` or `[env]` treatment by the configuration that call was given: it
-  shows what opencode was configured with, not what the model received. A probe that is refused or
-  fails leaves the arm unproven, and the run stops.
+  shows what opencode was configured with, not what the model received. It fails an `[env]`
+  template that reads a variable the call's environment does not hold. A probe that is refused or
+  fails leaves the arm unproven, and the run stops; `verify-arming` probes no arm when an opencode
+  pre-flight already refuses one.
 
 ## [0.14.0] - 2026-12-07
 

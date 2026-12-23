@@ -567,6 +567,15 @@ class ConfigSourceTests(unittest.TestCase):
         sc = make_scenario(adapter="opencode-cli", env=EnvConfig(vars=(("OTHER", "1"),)))
         self.assertEqual(self._verdicts(sc, self._obs()), [("env", False)])
 
+    def test_a_template_name_the_call_does_not_hold_FAILS(self) -> None:
+        sc = make_scenario(
+            adapter="opencode-cli", env=EnvConfig(vars=(("MODE", "${MY_TOOLS}/bin"),))
+        )
+        obs = self._obs(spawn_env={"OPENCODE_CONFIG_CONTENT": "{}", "MODE": "/bin"})
+        (check,) = arming.verify_arming(sc, obs)
+        self.assertFalse(check.ok, check.detail)
+        self.assertIn("NOT_IN_CALL=['MY_TOOLS']", check.detail)
+
     def test_a_failed_probe_is_unknown(self) -> None:
         (check,) = arming.verify_arming(self.sc, self._obs(spawn_ok=False, detail="refused"))
         self.assertFalse(check.ok)
@@ -585,6 +594,17 @@ class InitSourceReportTests(unittest.TestCase):
 
     def test_an_observation_is_from_an_init_event_unless_it_says_otherwise(self) -> None:
         self.assertEqual((make_obs().source, make_obs().context_path), ("init", None))
+
+    def test_a_template_name_the_spawn_does_not_hold_changes_nothing(self) -> None:
+        sc = make_scenario(env=EnvConfig(vars=(("MODE", "${MY_TOOLS}/bin"),)))
+        self.assertEqual(
+            arming.render_checks(
+                "arm", arming.verify_arming(sc, make_obs(spawn_env={"MODE": "/bin"}))
+            ),
+            "  arm:\n"
+            "    [PASS/verified] (env) declared env vars reach the spawn environment\n"
+            "           declared=['MODE']",
+        )
 
     def test_the_report_of_a_missing_init_event(self) -> None:
         sc = make_scenario(env=EnvConfig(vars=(("MODE", "strict"),)))

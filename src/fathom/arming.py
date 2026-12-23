@@ -39,8 +39,9 @@ the copy leaves out fails here, as it would fail in every trial.
 An observation says where it comes from. ``source="init"`` is a ``claude`` spawn, whose init
 event lists what the session loaded; the table above describes it. ``source="config"`` is a
 call of opencode, which announces nothing, so it is held to the configuration it was given: the
-context file that configuration names takes the place of the argv's, ``env`` is checked the same
-way, and ``plugins`` and ``settings`` cannot be proven, so they fail.
+context file that configuration names takes the place of the argv's; ``env`` is checked the same
+way, and no template there may read a name the call's environment does not hold; ``plugins`` and
+``settings`` cannot be proven, so they fail.
 
 Pure functions over an :class:`ArmingObservation`; the probe that produces the
 observation lives in :mod:`fathom.armingprobe` (for opencode, in
@@ -131,6 +132,9 @@ class ArmingObservation:
     source: str = "init"
     # The context file the call's configuration names; only with source "config".
     context_path: str | None = None
+    # With source "config", the names the call's environment held before [env] was applied,
+    # which are all a template can read; None: the names of spawn_env.
+    env_names_before: tuple[str, ...] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -470,6 +474,15 @@ def _check_settings(sc: ResolvedScenario, obs: ArmingObservation) -> list[Arming
     return checks
 
 
+def _names_not_in_call(sc: ResolvedScenario, obs: ArmingObservation) -> list[str]:
+    """The names the ``[env]`` templates read that the call's environment did not hold."""
+    from fathom.adapters.isolation import _ENV_VAR_RE
+
+    held = obs.spawn_env if obs.env_names_before is None else obs.env_names_before
+    read = (name for _, template in sc.env.vars for name in _ENV_VAR_RE.findall(template))
+    return [name for name in dict.fromkeys(read) if name != "workspace" and name not in held]
+
+
 def _check_env(sc: ResolvedScenario, obs: ArmingObservation) -> list[ArmingCheck]:
     missing: list[str] = []
     empty: list[str] = []
@@ -491,6 +504,12 @@ def _check_env(sc: ResolvedScenario, obs: ArmingObservation) -> list[ArmingCheck
         problems.append(f"EMPTY={empty}")
     if unsubstituted:
         problems.append(f"UNSUBSTITUTED={unsubstituted}")
+    # A name the call is not given substitutes as empty, and what is left can look like a value.
+    # An opencode arm is given a short list of the host's variables, so this befalls set ones.
+    if obs.source == "config" and (not_held := _names_not_in_call(sc, obs)):
+        problems.append(
+            f"NOT_IN_CALL={not_held} (an opencode arm sees only the listed host variables)"
+        )
     ok = not problems
     return [
         ArmingCheck(

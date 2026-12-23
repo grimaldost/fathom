@@ -150,7 +150,7 @@ class TestCeilingByAdapter(unittest.TestCase):
 
     def test_an_adapter_held_to_loopback_providers_says_that_instead(self):
         text = self._plan("claude-cli", "opencode-cli")
-        self.assertIn("ceiling: $5.00 (leaves out 1 trials without a cap)\n", text)
+        self.assertIn("ceiling: $5.00 (leaves out 1 trial without a cap)\n", text)
         (line,) = [ln for ln in text.splitlines() if "no per-spawn cap" in ln]
         self.assertEqual(
             line,
@@ -164,7 +164,7 @@ class TestCeilingByAdapter(unittest.TestCase):
             self._plan("claude-cli", "opencode-cli", limit=1),
         )
         self.assertIn(
-            "ceiling: $0.00 (leaves out 1 trials without a cap)\n", self._plan("opencode-cli")
+            "ceiling: $0.00 (leaves out 1 trial without a cap)\n", self._plan("opencode-cli")
         )
 
     def test_one_more_repeat_says_what_its_ceiling_leaves_out(self):
@@ -172,7 +172,7 @@ class TestCeilingByAdapter(unittest.TestCase):
             (("claude-cli",), "ceiling $5.00 for 1 trials"),
             (
                 ("claude-cli", "opencode-cli"),
-                "ceiling $5.00 (leaves out 1 trials without a cap) for 2 trials",
+                "ceiling $5.00 (leaves out 1 trial without a cap) for 2 trials",
             ),
         ):
             self._complete(len(adapters))

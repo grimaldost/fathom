@@ -1445,7 +1445,7 @@ class ArmingGateTests(unittest.TestCase):
                     text,
                 )
                 if expected == EXIT_OK:
-                    self.assertIn("ceiling: $5.00 (leaves out 1 trials without a cap)\n", text)
+                    self.assertIn("ceiling: $5.00 (leaves out 1 trial without a cap)\n", text)
                     self.assertIn("arming: all declared treatments verified", text)
                     shutil.rmtree(self.ledger_dir)
 
