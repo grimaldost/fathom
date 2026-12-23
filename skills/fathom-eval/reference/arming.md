@@ -35,10 +35,10 @@ and for the deltas it prints beside every other arm.
 
 ```toml
 name = "nudge"                 # required; the arm's name in the ledger and the scorecard
-adapter = "claude-cli"         # required; the only known value
-model = "claude-haiku-5-5"     # required; passed to `claude --model`
+adapter = "claude-cli"         # required; or "opencode-cli" (see "Arms on opencode")
+model = "claude-haiku-5-5"     # required; passed to `claude --model`; on opencode, provider/model
 strategy = "single-session"    # required; see the strategy table
-effort = "low"                 # required; passed to `claude --effort` unchanged
+effort = "low"                 # required; passed to `claude --effort`; on opencode, a variant
 # comparator = "bare"          # optional; buy a cell only after bare completed it ("Comparator")
 
 [tools]
@@ -94,11 +94,22 @@ What `fathom run` does with a faulty arm file:
 - An unknown `strategy` stops the run (including `--dry-run`) before anything spawns.
 - An unknown `adapter` refuses `fathom run` (including `--dry-run`) and `fathom verify-arming`
   with exit 1, before anything is planned or spawned: `error: scenario 'nudge' has unknown
-  adapter 'claude'; known: claude-cli`. So does a treatment table, or a tool rule with a
-  specifier (`Bash(python:*)`), that the arm's adapter does not support (`claude-cli` supports
-  them all), and an `allowed` or `disallowed` entry that is not a string.
+  adapter 'claude'; known: claude-cli, opencode-cli`. So does a treatment table, or a tool rule
+  with a specifier (`Bash(python:*)`), that the arm's adapter does not support (`claude-cli`
+  supports them all, `opencode-cli` only `[context]` and `[env]`), a tool name `opencode-cli`
+  does not know, and an `allowed` or `disallowed` entry that is not a string.
 - A `comparator` that names no loaded arm, names the arm itself, or forms a cycle ("Comparator",
   below) also stops the run (including `--dry-run`).
+
+### Arms on opencode
+
+An arm with `adapter = "opencode-cli"` runs `opencode run`, on opencode 2.2.5 only, against a
+model served from this machine. `FATHOM_OPENCODE_PROVIDERS` names the JSON file that declares the
+providers, and `model` is one of its models as `provider/model`. `effort` is sent as the model's
+variant; `"default"` sends none. The tool lists take `read`, `edit` (which includes writing
+files), `websearch`, `webfetch`, `grep`, `glob` and `shell`. The agent sees only a short list of
+the host's variables; what else it needs goes in `[env]`. The rest of this section describes
+`claude-cli` arms.
 
 ### Tools and default-deny
 

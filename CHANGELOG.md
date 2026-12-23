@@ -38,24 +38,30 @@ versions are not part of this repository's history. Tags start at 0.8.0.
   with which error type and status, the cost and token sums of its steps, and the completed tool
   calls. It never raises. Recorded streams of opencode 2.2.5 under `tests/fixtures/opencode/` pin
   the version.
-- An arm can run on opencode: `adapter = "opencode-cli"`, measured on opencode 2.2.5, with models
-  served from this machine only. Set `FATHOM_OPENCODE_PROVIDERS` to the path of a JSON file with
-  the one key `providers`, holding opencode's provider entries (`name`, `env`, `package`,
-  `settings.baseURL`, `models` with `name` and `cost`); every base URL must be on 127.0.0.1,
-  localhost or ::1, and any other key is refused. `FATHOM_OPENCODE_BINARY` names the executable,
-  otherwise `opencode` on `PATH`; a batch file is refused. An arm's `model` is `provider/model` of
-  a declared provider, its `effort` is sent as a model variant (`default` sends none), and its
-  tool lists take opencode's keys `read`, `edit`, `websearch`, `webfetch`, `grep`, `glob` and
-  `shell`, everything else being denied. `[context]` and `[env]` are supported, except that
+- An arm can run on opencode: `adapter = "opencode-cli"`, with models served from this machine
+  only. It runs on opencode 2.2.5, the release it was measured on; before a call's first prompt
+  the executable is asked for its version, and any other is refused. Set
+  `FATHOM_OPENCODE_PROVIDERS` to the path of a JSON file with the one key `providers`, holding
+  opencode's provider entries (`name`, `env`, `package`, `settings.baseURL`, `models` with `name`
+  and `cost`); every base URL must be on 127.0.0.1, localhost or ::1, `package` must be
+  `@opencode/ai/providers/openai-compatible`, and any other key is refused.
+  `FATHOM_OPENCODE_BINARY` names the executable, otherwise `opencode` on `PATH`; a batch file is
+  refused. An arm's `model` is `provider/model`, both declared in that file, its `effort` is sent
+  as a model variant (`default` sends none), and its tool lists take opencode's keys `read`,
+  `edit`, `websearch`, `webfetch`, `grep`, `glob` and `shell`, everything else being denied;
+  opencode still offers its `skill` tool. `[context]` and `[env]` are supported, except that
   `[env]` may not set the variables that configure opencode or name its home; `[plugins]`,
   `[settings]` and tool specifiers are refused. Each call gets a private home that is removed
-  afterwards, and no `OPENCODE_*`, `XDG_*` or `CLAUDE_*` variable of the host; a host proxy is
-  inherited with this machine added to its `NO_PROXY` list, which `[env]` may not set. A run is
-  refused while opencode configuration (`opencode.json`, `opencode.jsonc`, `.opencode`, `.agents`)
-  lies in the workspace, in a folder above it or in the machine's own opencode folder. No
-  per-spawn cap is enforced, and `cost_source` is `configured` when opencode priced the tokens
-  from the prices in the providers file. An arm with a `[context]` cannot be proven armed yet, so
-  it needs `--skip-arming-check`.
+  afterwards and, but for opencode's database, made anew before each attempt. The agent gets an
+  allow list of the host's variables, not the host's environment: the system's own, `PATH`, the
+  temporary folders, the locale, the proxy variables with this machine added to `NO_PROXY` (which
+  `[env]` may not set), and the ones a provider names in `env`; an arm that needs another declares
+  it in `[env]`. A run is refused while opencode configuration (`opencode.json`, `opencode.jsonc`,
+  `.opencode`, `.agents`) lies in the workspace, in a folder above it or in the machine's own
+  opencode folder. A model server that does not answer is an infrastructure error. No per-spawn
+  cap is enforced, and `cost_source` is `configured` when opencode priced the tokens from the
+  prices in the providers file. An arm with a `[context]` cannot be proven armed yet, so it needs
+  `--skip-arming-check`.
 
 ## [0.14.0] - 2026-12-07
 

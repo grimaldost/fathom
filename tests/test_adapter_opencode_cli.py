@@ -15,6 +15,7 @@ import dataclasses
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -56,6 +57,10 @@ from fathom.scenario import (
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "opencode"
 
+PACKAGE = "@opencode/ai/providers/openai-compatible"
+# What `opencode --version` prints, as recorded from the measured release.
+VERSION_LINE = "opencode v2.2.5\n"
+
 
 def fixture(name: str) -> str:
     return (FIXTURES / f"{name}.jsonl").read_text(encoding="utf-8")
@@ -86,7 +91,7 @@ def provider(url: object = "http://127.0.0.1:8080/v1", **extra) -> dict:
     return {
         "name": "Stub",
         "env": ["STUB_API_KEY"],
-        "package": "an/openai-compatible-package",
+        "package": PACKAGE,
         "settings": {"baseURL": url},
         "models": {"stub-model": {"name": "Stub Model", "cost": {"input": 3, "output": 15}}},
         **extra,
@@ -116,15 +121,36 @@ def done(stdout: str = "", code: int = 0, stderr: str = "") -> subprocess.Comple
     return subprocess.CompletedProcess([], code, stdout, stderr)
 
 
+def link_folder(link: Path, target: Path) -> None:
+    """*link*, a link to the folder *target*: on Windows a junction, which any account can make."""
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
 class RecordingSpawn:
     """Stands in for the process boundary: replays results in order, and keeps each call with
-    what the private home held while the process would have run."""
+    what the private home held while the process would have run.
 
-    def __init__(self, *results) -> None:
+    The question for the executable's version is kept apart, in ``versions``, and answered with
+    *version*: a result, an exception, or the measured release's own line."""
+
+    def __init__(self, *results, version=None) -> None:
         self.results = list(results) or [done(fixture("text-only"))]
+        self.version = version if version is not None else done(VERSION_LINE)
         self.calls: list[dict] = []
+        self.versions: list[dict] = []
 
     def __call__(self, argv, *, input, timeout, env, cwd):
+        if list(argv[1:]) == ["--version"]:
+            asked = {"argv": list(argv), "timeout": timeout, "env": dict(env), "cwd": Path(cwd)}
+            self.versions.append({**asked, "models_so_far": len(self.calls)})
+            if isinstance(self.version, BaseException):
+                raise self.version
+            return self.version
         config_dir = Path(env["OPENCODE_CONFIG_DIR"])
         content = json.loads(env["OPENCODE_CONFIG_CONTENT"])
         self.calls.append(
@@ -227,7 +253,7 @@ class OpencodeCase(unittest.TestCase):
     def assert_refused(self, *expected: str, scenario=None, **runner_kw) -> str:
         spawn = RecordingSpawn()
         record = self.run_arm(spawn, scenario, **runner_kw)
-        self.assertEqual(spawn.calls, [], "a refused arm must not spawn")
+        self.assertEqual((spawn.versions, spawn.calls), ([], []), "a refused arm must not spawn")
         self.assertIs(record.status, ExitStatus.INFRASTRUCTURE, record.result_text)
         for text in expected:
             self.assertIn(text, record.result_text)
@@ -314,14 +340,62 @@ class TestBinary(OpencodeCase):
         self.assertIn("absent.exe", problem)
 
     def test_a_spawn_that_finds_no_file_is_infrastructure(self):
-        record = self.run_arm(RecordingSpawn(FileNotFoundError("gone")))
-        self.assertIs(record.status, ExitStatus.INFRASTRUCTURE)
-        self.assertIn("opencode CLI not found", record.result_text)
+        gone = FileNotFoundError("gone")
+        for spawn in (RecordingSpawn(gone), RecordingSpawn(version=gone)):
+            record = self.run_arm(spawn)
+            self.assertIs(record.status, ExitStatus.INFRASTRUCTURE)
+            self.assertIn("opencode CLI not found", record.result_text)
 
     def test_a_spawn_the_system_refuses_is_infrastructure(self):
-        record = self.run_arm(RecordingSpawn(OSError("not a valid application")))
-        self.assertIs(record.status, ExitStatus.INFRASTRUCTURE)
-        self.assertIn("not a valid application", record.result_text)
+        refused = OSError("not a valid application")
+        for spawn in (RecordingSpawn(refused), RecordingSpawn(version=refused)):
+            record = self.run_arm(spawn)
+            self.assertIs(record.status, ExitStatus.INFRASTRUCTURE)
+            self.assertIn("not a valid application", record.result_text)
+
+
+class TestVersion(OpencodeCase):
+    """The permissions hold in the form one release was measured to honour, so only that runs."""
+
+    def test_it_is_asked_once_before_the_first_model_call(self):
+        failed = done(error_stream(status=503), 1)
+        spawn = RecordingSpawn(failed, failed, done(fixture("text-only")))
+        record = self.run_arm(spawn)
+        self.assertEqual((record.status, len(spawn.calls)), (ExitStatus.OK, 3))
+        (asked,) = spawn.versions
+        self.assertEqual(asked["models_so_far"], 0)
+        self.assertEqual(asked["argv"], [str(self.binary), "--version"])
+        self.assertEqual(asked["env"], spawn.calls[0]["env"])
+        self.assertTrue(asked["cwd"].is_relative_to(spawn.calls[0]["home"]))
+        self.assertLessEqual(asked["timeout"], 60)
+
+    def test_another_version_or_none_is_refused_before_any_model_call(self):
+        cases = {
+            "a later release": (done("opencode v2.2.6\n"), "2.2.6"),
+            "an earlier release": (done("opencode v1.18.9\n"), "1.18.9"),
+            "a longer number": (done("opencode v2.2.50\n"), "2.2.50"),
+            "a pre-release": (done("opencode v2.2.5-beta.1\n"), "2.2.5-beta.1"),
+            "another program": (done("Python 3.14.3\n"), "Python 3.14.3"),
+            "more than a version": (done("opencode v2.2.5\nopencode v9\n"), "v9"),
+            "nothing": (done(""), "none"),
+            "a failure": (done(VERSION_LINE, 1, "broken"), "broken"),
+            "no answer in time": (subprocess.TimeoutExpired(["oc"], 60), "60"),
+        }
+        for name, (answer, found) in cases.items():
+            with self.subTest(answer=name):
+                spawn = RecordingSpawn(version=answer)
+                record = self.run_arm(spawn)
+                self.assertEqual((len(spawn.versions), spawn.calls), (1, []))
+                self.assertIs(record.status, ExitStatus.INFRASTRUCTURE)
+                self.assertIn(found, record.result_text)
+                self.assertIn("2.2.5", record.result_text)
+                self.assertEqual(self.left_behind(), [])
+
+    def test_nothing_is_asked_while_something_else_stands_against_the_call(self):
+        (self.workspace / "opencode.json").write_text("{}", encoding="utf-8")
+        spawn = RecordingSpawn()
+        self.run_arm(spawn)
+        self.assertEqual((spawn.versions, spawn.calls), ([], []))
 
 
 # ---------------------------------------------------------------------------
@@ -668,7 +742,24 @@ class TestProviders(OpencodeCase):
             "prices that are no object": one(provider(models={"m": {"cost": 3}})),
             "a name that is no text": one(provider(name=3)),
             "a name read from a file": one(provider(name="{file:C:/x}")),
-            "a package read from the environment": one(provider(package="{env:X}")),
+            "no package": without("package"),
+            "a package that is no text": one(provider(package=3)),
+            **{
+                f"the package {name!r}": one(provider(package=name))
+                for name in (
+                    "@ai-sdk/openai-compatible",
+                    "aisdk:some-gateway-provider",
+                    "file:///C:/x/provider.js",
+                    PACKAGE + "/",
+                    PACKAGE.upper(),
+                    "{env:X}",
+                    "",
+                )
+            },
+            "a price no float holds": one(provider(models={"m": {"cost": {"input": 10**400}}})),
+            "a price that is infinite": json.dumps({"providers": {"stub": provider()}}).replace(
+                '"input": 3', '"input": 1e999'
+            ),
             "an env that is no list": one(provider(env="STUB_API_KEY")),
             "an env that names no variable": one(provider(env=[""])),
             "an entry that is no object": one("http://127.0.0.1/v1"),
@@ -693,6 +784,33 @@ class TestProviders(OpencodeCase):
                 self.assert_refused("FATHOM_OPENCODE_PROVIDERS")
                 (problem,) = opencode_preflight([arm()])
                 self.assertIn("FATHOM_OPENCODE_PROVIDERS", problem)
+
+    def test_a_refused_price_and_package_are_named_in_the_message(self):
+        for entry, expected in (
+            (provider(models={"m": {"cost": {"input": 10**400}}}), "'m'"),
+            (provider(package="some-package"), PACKAGE),
+        ):
+            self.write_providers({"stub": entry})
+            self.assertIn(expected, self.assert_refused("'stub'"))
+
+    def test_an_arm_of_a_model_its_provider_does_not_declare_is_refused(self):
+        models = {"stub-model": {"name": "M"}, "family/name": {}}
+        for model in ("stub/other", "stub/other#low", "stub/Stub-model", "stub/family"):
+            with self.subTest(model=model):
+                self.write_providers({"stub": provider(models=models)})
+                self.assert_refused("'bare'", "stub-model", scenario=arm(model=model))
+                (problem,) = opencode_preflight([arm(name="fine"), arm(model=model)])
+                self.assertIn("'bare'", problem)
+        for entry in (provider(models={}), {k: v for k, v in provider().items() if k != "models"}):
+            self.write_providers({"stub": entry})
+            self.assert_refused("'bare'")
+        self.write_providers({"stub": provider(models=models)})
+        for model in ("stub/stub-model", "stub/stub-model#low", "stub/family/name"):
+            with self.subTest(model=model):
+                self.assertEqual(opencode_preflight([arm(model=model)]), [])
+                self.assertIs(
+                    self.run_arm(RecordingSpawn(), arm(model=model)).status, ExitStatus.OK
+                )
 
     def test_loopback_base_urls_are_accepted(self):
         for url in (
@@ -729,8 +847,8 @@ class TestProviders(OpencodeCase):
                 self.assertIn("STUB_API_KEY", problem)
 
     def test_a_named_variable_the_runner_withholds_is_refused_not_passed(self):
-        # Names a child never gets, whoever asks: the Claude API key and the runner's own.
-        for name in ("ANTHROPIC_API_KEY", "OPENCODE_API_KEY", "FATHOM_KEY"):
+        # Names that configure opencode or the call, and fathom's own: declared or not.
+        for name in ("OPENCODE_CONFIG", "XDG_KEY", "claude_key", "FATHOM_KEY", "Home", "PWD"):
             with self.subTest(name=name):
                 self.patch_env(**{name: "a-secret-value"})
                 self.write_providers({"stub": provider(env=[name])})
@@ -842,37 +960,126 @@ class TestEnvironment(OpencodeCase):
         self.assertEqual(ours, named | set(self.SWITCHES) | {"OPENCODE_CONFIG_CONTENT"})
         self.assertEqual([env[name] for name in self.SWITCHES], ["1", "1", "1"])
 
-    def test_no_state_of_fathom_reaches_the_process(self):
+    # What of the host a process gets, by name: nothing else, whatever it is called.
+    ALLOWED = (
+        "SYSTEMROOT",
+        "WINDIR",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "PATHEXT",
+        "OS",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "PROCESSOR_IDENTIFIER",
+        "PROCESSOR_LEVEL",
+        "PROCESSOR_REVISION",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "COMMONPROGRAMW6432",
+        "ALLUSERSPROFILE",
+        "PUBLIC",
+        "COMPUTERNAME",
+        "USERDOMAIN",
+        "USERNAME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PATH",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    )
+
+    def test_each_variable_of_the_list_reaches_the_process(self):
+        folders = {"TMPDIR", "TEMP", "TMP", "PROGRAMDATA"}
+        planted = {name: f"value-of-{name}" for name in self.ALLOWED if name not in folders}
+        self.patch_env(**planted)
+        env = self._env()
+        self.assertEqual({name: env.get(name) for name in planted}, planted)
+        self.assertEqual({name: env.get(name) for name in folders}, self._host(*folders))
+
+    def _host(self, *names: str) -> dict[str, str]:
+        return {name: os.environ[name] for name in names}
+
+    @unittest.skipIf(os.name == "nt", "the names of a POSIX login")
+    def test_the_names_of_a_posix_login_reach_the_process(self):
+        planted = {"USER": "u", "SHELL": "/bin/x", "TERM": "dumb"}
+        self.patch_env(**planted)
+        env = self._env()
+        self.assertEqual({name: env.get(name) for name in planted}, planted)
+
+    def test_no_other_variable_of_the_host_reaches_the_process(self):
+        planted = {
+            "DATABASE_URL": "postgres://user:s1@db/x",
+            "PGPASSWORD": "s2",
+            "SENTRY_DSN": "https://s3@sentry.example/1",
+            "AWS_ACCESS_KEY_ID": "s4",
+            "AWS_PROFILE": "s5",
+            "GOOGLE_APPLICATION_CREDENTIALS": "s6",
+            "OPENAI_APIKEY": "s7",
+            "OTHER_API_KEY": "s8",
+            "client_secret": "s9",
+            "GITHUB_ACTOR": "s10",
+            "ANTHROPIC_API_KEY": "s11",
+            "SSH_AUTH_SOCK": "s12",
+            "PYTHONPATH": "s13",
+            "NODE_OPTIONS": "s14",
+            "PWD": "s15",
+            "OLDPWD": "s16",
+            "FATHOM_HOME": "s17",
+            "FATHOM_STREAM_TAG": "s18",
+            "LCX": "s19",
+            "PATHS": "s20",
+        }
+        self.patch_env(**planted)
+        env = self._env()
+        self.assertEqual({n for n in planted if n in env or n.upper() in env}, set())
+        self.assertEqual({v for v in env.values() if v in planted.values()}, set())
+        # And as a whole: every name is the runner's, the provider's or one of the list.
+        ours = {*self.HOME_VARS, *self.SWITCHES, "OPENCODE_CONFIG_CONTENT", "STUB_API_KEY"}
+        ours |= {"NO_PROXY", "USER", "SHELL", "TERM", *self.ALLOWED}
+        rest = {n for n in map(str.upper, env) if n not in ours and not n.startswith("LC_")}
+        self.assertEqual(rest, set())
+
+    def test_a_variable_a_provider_declares_reaches_the_process(self):
+        self.patch_env(ANTHROPIC_API_KEY="k1", MY_DSN="k2")
+        self.write_providers({"stub": provider(env=["ANTHROPIC_API_KEY", "MY_DSN"])})
+        env = self._env()
+        self.assertEqual((env["ANTHROPIC_API_KEY"], env["MY_DSN"]), ("k1", "k2"))
+        self.assertNotIn("STUB_API_KEY", env)
+
+    def test_the_data_root_is_withheld_from_what_does_reach_it(self):
         data_root = self.root / "data-root"
-        planted = dict.fromkeys(("PWD", "OLDPWD", "FATHOM_HOME", "FATHOM_STREAM_TAG"), "C:/x")
-        self.patch_env(**planted, VIRTUAL_ENV=str(data_root / ".venv"))
+        inside, outside = str(data_root / ".venv" / "bin"), str(self.root / "bin")
+        self.patch_env(PATH=os.pathsep.join((inside, outside)), LOCALAPPDATA=str(data_root / "x"))
         with hidden_from_children(data_root):
             env = self._env()
-        left = {n for n in env if n.upper().startswith("FATHOM_")}
-        self.assertEqual(left | (env.keys() & {"PWD", "OLDPWD", "VIRTUAL_ENV"}), set())
-
-    def test_no_secret_reaches_the_process_but_the_providers_own(self):
-        secrets = {
-            "OTHER_API_KEY": "s1",
-            "SOME_TOKEN": "s2",
-            "client_secret": "s3",
-            "DB_PASSWORD": "s4",
-            "GH_HOST": "s5",
-            "GITHUB_ACTOR": "s6",
-            "ANTHROPIC_API_KEY": "s7",
-        }
-        self.patch_env(**secrets, KEYBOARD="kept")
-        env = self._env()
-        self.assertEqual(set(secrets.values()) & set(env.values()), set())
-        self.assertEqual(env["STUB_API_KEY"], "not-a-key")
-        self.assertEqual(env["KEYBOARD"], "kept")
+        self.assertEqual(env["PATH"], outside)
+        self.assertNotIn("LOCALAPPDATA", env)
 
     def test_the_arms_own_variables_come_last(self):
-        self.patch_env(MODE="host", BASE="b")
-        variables = (("MODE", "arm"), ("WHERE", "${workspace}"), ("JOINED", "${BASE}-x"))
+        self.patch_env(LANG="host", TZ="z", UNLISTED="host")
+        variables = (
+            ("LANG", "arm"),
+            ("WHERE", "${workspace}"),
+            ("JOINED", "${TZ}-x"),
+            ("FORWARDED", "${UNLISTED}"),
+        )
         env = self._env(arm(env=EnvConfig(vars=variables)))
-        self.assertEqual((env["MODE"], env["JOINED"]), ("arm", "b-x"))
+        self.assertEqual((env["LANG"], env["JOINED"]), ("arm", "z-x"))
         self.assertEqual(env["WHERE"], str(self.workspace))
+        # An arm declares a value; it does not forward a variable the host keeps to itself.
+        self.assertEqual(env["FORWARDED"], "")
 
     def test_the_temporary_folder_is_inherited_and_holds_the_private_home(self):
         folders = {name: self.root / f"{name}-folder" for name in ("TMPDIR", "TEMP", "TMP")}
@@ -1017,13 +1224,7 @@ class TestFoldersSearched(unittest.TestCase):
             real, link = root / "real" / "workspace", root / "links" / "workspace"
             real.mkdir(parents=True)
             link.parent.mkdir()
-            if os.name == "nt":
-                # A junction, which any account can make; a symbolic link takes a privilege.
-                import _winapi
-
-                _winapi.CreateJunction(str(real), str(link))
-            else:
-                link.symlink_to(real, target_is_directory=True)
+            link_folder(link, real)
             self.assertLessEqual(
                 {root / "real", root / "links"}, set(opencode_cli._folders_from(link))
             )
@@ -1093,6 +1294,7 @@ class TestOutcomes(OpencodeCase):
     def test_failures_that_no_retry_can_clear_are_infrastructure(self):
         cases = {
             "no route, or an unknown model": {"type": "provider.no-route"},
+            "a server that does not answer": {"type": "provider.transport"},
             "status 401": {"status": 401},
             "status 403": {"status": 403},
             "an authentication type": {"type": "provider.auth"},
@@ -1223,6 +1425,242 @@ class TestCleanup(OpencodeCase):
         self.run_arm(RecordingSpawn(_write))
         self.assertEqual(self.left_behind(), [])
 
+    def test_a_link_an_arm_leaves_is_removed_and_not_followed(self):
+        outside = Outside(self.root / "outside")
+
+        def _link(env):
+            link_folder(Path(env["HOME"]) / "link", outside.folder)
+            return done(fixture("text-only"))
+
+        self.run_arm(RecordingSpawn(_link))
+        self.assertEqual(self.left_behind(), [])
+        outside.assert_unchanged(self)
+
+
+class Outside:
+    """A folder outside the private home, with a read-only file and a read-only folder."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        (folder / "sub").mkdir(parents=True)
+        for path in (folder / "kept", folder / "sub" / "kept"):
+            path.write_bytes(b"outside")
+            path.chmod(stat.S_IREAD)
+        (folder / "sub").chmod(stat.S_IREAD | stat.S_IEXEC)
+        self.before = self._state()
+
+    def _state(self) -> dict[str, tuple[int, bytes]]:
+        paths = (self.folder, *sorted(self.folder.rglob("*")))
+        return {str(p): (p.stat().st_mode, p.read_bytes() if p.is_file() else b"") for p in paths}
+
+    def assert_unchanged(self, case: unittest.TestCase) -> None:
+        case.assertEqual(self._state(), self.before)
+        # So that the test's own folder can be removed.
+        for path in (self.folder / "sub", *self.folder.rglob("kept")):
+            path.chmod(stat.S_IRWXU)
+
+
+class TestRemoval(unittest.TestCase):
+    """The one function that removes a private home, or a part of it between attempts."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+
+    def _remove(self, path: Path | None = None) -> None:
+        opencode_cli._remove_tree(path or self.home)
+
+    def test_a_link_to_a_folder_is_removed_and_not_followed(self):
+        outside = Outside(self.root / "outside")
+        link_folder(self.home / "link", outside.folder)
+        (self.home / "sub").mkdir()
+        link_folder(self.home / "sub" / "link", outside.folder / "sub")
+        self._remove()
+        self.assertFalse(self.home.exists())
+        outside.assert_unchanged(self)
+
+    def test_a_link_that_cannot_be_removed_at_first_is_not_followed_either(self):
+        # In a read-only folder, where a POSIX system refuses the removal once: what is then made
+        # writable is the folder, and never the link, which would change what it points to.
+        outside = Outside(self.root / "outside")
+        folder = self.home / "folder"
+        folder.mkdir()
+        link_folder(folder / "link", outside.folder / "sub")
+        folder.chmod(stat.S_IREAD | stat.S_IEXEC)
+        self._remove()
+        self.assertFalse(self.home.exists())
+        outside.assert_unchanged(self)
+
+    def test_a_symbolic_link_is_removed_and_not_followed(self):
+        outside = Outside(self.root / "outside")
+        try:
+            (self.home / "file").symlink_to(outside.folder / "kept")
+            (self.home / "folder").symlink_to(outside.folder, target_is_directory=True)
+        except OSError:
+            outside.assert_unchanged(self)
+            self.skipTest("this account cannot make a symbolic link")
+        self._remove()
+        self.assertFalse(self.home.exists())
+        outside.assert_unchanged(self)
+
+    def test_a_link_in_place_of_the_folder_itself_is_removed_and_not_followed(self):
+        outside = Outside(self.root / "outside")
+        link = self.root / "replaced"
+        link_folder(link, outside.folder)
+        self._remove(link)
+        self.assertFalse(os.path.lexists(link))
+        outside.assert_unchanged(self)
+
+    def test_read_only_files_and_folders_are_removed(self):
+        folder = self.home / "a" / "b" / "c"
+        folder.mkdir(parents=True)
+        for place in (self.home, folder):
+            (place / "object").write_bytes(b"x")
+            (place / "object").chmod(stat.S_IREAD)
+        for place in (folder, folder.parent, folder.parent.parent):
+            place.chmod(stat.S_IREAD | stat.S_IEXEC)
+        self._remove()
+        self.assertFalse(self.home.exists())
+
+    def test_a_file_that_shares_its_content_with_one_outside_does_not_change_it(self):
+        kept = self.root / "kept"
+        kept.write_bytes(b"outside")
+        kept.chmod(stat.S_IREAD)
+        os.link(kept, self.home / "shared")
+        before = kept.stat().st_mode
+        with mock.patch.object(opencode_cli.time, "sleep"):
+            self._remove()
+        self.assertEqual((kept.stat().st_mode, kept.read_bytes()), (before, b"outside"))
+        kept.chmod(stat.S_IRWXU)
+
+    def test_a_removal_that_works_waits_for_nothing(self):
+        (self.home / "a").mkdir()
+        with mock.patch.object(opencode_cli.time, "sleep", side_effect=AssertionError("waited")):
+            self._remove()
+        self.assertFalse(self.home.exists())
+
+    def test_a_locked_file_is_waited_for(self):
+        real, waits = shutil.rmtree, []
+
+        def _locked(path, *, onexc):
+            if len(waits) < 2:
+                onexc(os.unlink, os.path.join(path, "locked"), PermissionError("in use"))
+            else:
+                real(path, onexc=onexc)
+
+        (self.home / "locked").write_bytes(b"x")
+        with (
+            mock.patch.object(opencode_cli.shutil, "rmtree", _locked),
+            mock.patch.object(opencode_cli.time, "sleep", waits.append),
+        ):
+            self._remove()
+        self.assertEqual(len(waits), 2)
+        self.assertFalse(self.home.exists())
+
+    def test_a_file_is_removed_and_what_is_not_there_is_no_error(self):
+        file = self.root / "file"
+        file.write_bytes(b"x")
+        file.chmod(stat.S_IREAD)
+        self._remove(file)
+        self._remove(file)
+        self.assertFalse(file.exists())
+
+
+class TestBetweenAttempts(OpencodeCase):
+    """An attempt that failed leaves the next one nothing opencode reads, but its database."""
+
+    READ = ("profile", "opencode-config", "xdg/config", "xdg/state", "xdg/cache", "xdg/data")
+
+    def _second_home(self, leave) -> dict[str, str]:
+        """The home as the second attempt finds it, after *leave* ran in the first."""
+        found: dict[str, str] = {}
+
+        def _first(env):
+            leave(Path(env["OPENCODE_CONFIG_DIR"]).parent)
+            return done(error_stream(status=503), 1)
+
+        def _second(env):
+            home = Path(env["OPENCODE_CONFIG_DIR"]).parent
+            for path in home.rglob("*"):
+                content = path.read_text("utf-8") if path.is_file() else "folder"
+                found[path.relative_to(home).as_posix()] = content
+            return done(fixture("text-only"))
+
+        record = self.run_arm(RecordingSpawn(_first, _second))
+        self.assertIs(record.status, ExitStatus.OK, record.result_text)
+        self.assertEqual(self.left_behind(), [])
+        return found
+
+    def test_only_the_database_is_left(self):
+        databases = [f"xdg/data/opencode.db{end}" for end in ("", "-wal", "-shm")]
+        planted = [f"{folder}/{name}" for folder in self.READ for name in ("left", "opencode/left")]
+        planted += ["opencode-config/opencode.jsonc", "opencode-config/agents/worker.md"]
+
+        def _leave(home: Path) -> None:
+            for name in (*planted, *databases):
+                (home / name).parent.mkdir(parents=True, exist_ok=True)
+                (home / name).write_text("first attempt", encoding="utf-8")
+                (home / name).chmod(stat.S_IREAD if name in planted else stat.S_IRWXU)
+
+        found = self._second_home(_leave)
+        files = {name for name, content in found.items() if content != "folder"}
+        self.assertEqual(files, {"opencode-config/opencode.json", *databases})
+        self.assertEqual({found[name] for name in databases}, {"first attempt"})
+        self.assertLessEqual(set(self.READ), set(found))
+        self.assertEqual(
+            json.loads(found["opencode-config/opencode.json"]),
+            {"update": "disable", "providers": {"stub": provider()}},
+        )
+
+    def test_a_link_in_place_of_a_folder_is_replaced_and_not_followed(self):
+        for name in ("profile", "opencode-config", "xdg", "xdg/data", "xdg/cache"):
+            with self.subTest(replaced=name):
+                outside = self.root / f"outside-{name.replace('/', '-')}"
+                for inside in ("config", "data", "state", "cache"):
+                    (outside / inside).mkdir(parents=True)
+                    (outside / inside / "kept").write_text("outside", encoding="utf-8")
+                before = sorted(p.relative_to(outside).as_posix() for p in outside.rglob("*"))
+
+                def _leave(home: Path, name=name, outside=outside) -> None:
+                    opencode_cli._remove_tree(home / name)
+                    link_folder(home / name, outside)
+
+                found = self._second_home(_leave)
+                self.assertEqual([n for n in found if n.endswith("kept")], [])
+                after = sorted(p.relative_to(outside).as_posix() for p in outside.rglob("*"))
+                self.assertEqual(after, before)
+
+    def test_a_database_that_is_a_link_is_not_kept(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+
+        def _leave(home: Path) -> None:
+            link_folder(home / "xdg" / "data" / "opencode.db", outside)
+
+        self.assertNotIn("xdg/data/opencode.db", self._second_home(_leave))
+        self.assertTrue(outside.is_dir())
+
+    def test_what_cannot_be_cleared_stops_the_call(self):
+        real = opencode_cli._remove_tree
+
+        def _stuck(path):
+            if Path(path).name != "stuck":
+                real(path)
+
+        def _leave(env):
+            (Path(env["XDG_DATA_HOME"]) / "stuck").mkdir()
+            return done(error_stream(status=503), 1)
+
+        spawn = RecordingSpawn(_leave, done(fixture("text-only")))
+        with mock.patch.object(opencode_cli, "_remove_tree", _stuck):
+            record = self.run_arm(spawn)
+        self.assertEqual(len(spawn.calls), 1)
+        self.assertIs(record.status, ExitStatus.INFRASTRUCTURE)
+        self.assertIn("stuck", record.result_text)
+
 
 class TestStreamCopy(OpencodeCase):
     def test_each_attempts_stream_is_kept_when_a_folder_is_named(self):
@@ -1250,10 +1688,11 @@ class TestStreamCopy(OpencodeCase):
 # A real process, played by a Python script
 # ---------------------------------------------------------------------------
 
-# Named "run" and started as `python run --standalone ...` from the workspace, so the command
-# is the runner's own, unchanged, with the interpreter as the executable.
 FAKE_OPENCODE = """\
 import json, os, pathlib, sys
+if sys.argv[1:] == ["--version"]:
+    print("opencode v2.2.5")
+    sys.exit()
 here = pathlib.Path.cwd()
 (here / "seen-input").write_bytes(sys.stdin.buffer.read())
 content = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
@@ -1265,27 +1704,58 @@ sys.stdout.buffer.write((here / "replay").read_bytes())
 
 FAKE_SLEEPER = """\
 import os, pathlib, subprocess, sys, time
+version = sys.argv[1:] == ["--version"]
+if version and not pathlib.Path(__file__).with_name("version-hangs").exists():
+    print("opencode v2.2.5")
+    sys.exit()
 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
-pathlib.Path("pids").write_text(f"{os.getpid()} {child.pid}")
-sys.stdout.write((pathlib.Path("replay")).read_text(encoding="utf-8"))
-sys.stdout.flush()
+pathlib.Path(__file__).with_name("pids").write_text(f"{os.getpid()} {child.pid}")
+if not version:
+    sys.stdout.write(pathlib.Path("replay").read_text(encoding="utf-8"))
+    sys.stdout.flush()
 time.sleep(120)
 """
 
 
 class TestRealProcess(OpencodeCase):
+    """The runner's own process boundary, with the interpreter and a script as the executable."""
+
     def setUp(self) -> None:
         super().setUp()
-        self.patch_env(FATHOM_OPENCODE_BINARY=sys.executable)
+        self.script = self.root / "fake" / "opencode.py"
+        self.script.parent.mkdir()
 
     def _execute(self, script: str, replay: bytes, scenario=None, prompt="x"):
-        (self.workspace / "run").write_text(script, encoding="utf-8")
+        self.script.write_text(script, encoding="utf-8")
         (self.workspace / "replay").write_bytes(replay)
         scenario = scenario or arm()
-        runner = make_opencode_runner(scenario, max_budget_usd=None, credential_store=None)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            return runner.execute(prompt, self.workspace, scenario)
+
+        def _spawn(argv, **kw):
+            self.assertEqual(argv[0], str(self.binary))
+            command = [sys.executable, "-B", str(self.script), *argv[1:]]
+            return opencode_cli.opencode_spawn(command, **kw)
+
+        return self.run_arm(_spawn, scenario, prompt=prompt)
+
+    def test_it_is_the_boundary_a_runner_has_by_default(self):
+        default = OpencodeCliRunner.__init__.__kwdefaults__["spawn"]
+        self.assertIs(default, opencode_cli.opencode_spawn)
+
+    def _assert_all_gone(self) -> None:
+        pids = [int(p) for p in self.script.with_name("pids").read_text().split()]
+        self.assertEqual(len(pids), 2)
+        deadline = time.monotonic() + 10
+        while any(map(pid_alive, pids)) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertEqual([pid_alive(pid) for pid in pids], [False, False])
+        self.assertEqual(self.left_behind(), [])
+
+    def test_a_version_that_never_comes_is_bounded_and_leaves_no_process(self):
+        self.script.with_name("version-hangs").touch()
+        with mock.patch.object(opencode_cli, "_VERSION_TIMEOUT_S", 2.0):
+            record = self._execute(FAKE_SLEEPER, b"")
+        self.assertIs(record.status, ExitStatus.INFRASTRUCTURE)
+        self._assert_all_gone()
 
     def test_the_process_gets_the_command_the_prompt_and_the_environment(self):
         self.patch_env(
@@ -1308,7 +1778,7 @@ class TestRealProcess(OpencodeCase):
         self.assertEqual((self.workspace / "seen-input").read_bytes(), prompt.encode("utf-8"))
         seen = json.loads((self.workspace / "seen.json").read_text(encoding="utf-8"))
         command = build_opencode_command(binary="oc", model="stub/stub-model", effort="low")
-        self.assertEqual(seen["argv"], command[1:])
+        self.assertEqual(seen["argv"][1:], command[1:])
         self.assertEqual(seen["content"]["permission"], READ_EDIT)
         self.assertEqual(seen["content"]["agent"]["worker"]["permission"], READ_EDIT)
         names = {name.upper() for name in seen["names"]}
@@ -1330,13 +1800,7 @@ class TestRealProcess(OpencodeCase):
         self.assertLess(time.monotonic() - started, 60)
         self.assertIs(record.status, ExitStatus.TIMEOUT)
         self.assertEqual((record.duration_s, record.tokens_in), (2.0, 1))
-        pids = [int(p) for p in (self.workspace / "pids").read_text().split()]
-        self.assertEqual(len(pids), 2)
-        deadline = time.monotonic() + 10
-        while any(map(pid_alive, pids)) and time.monotonic() < deadline:
-            time.sleep(0.2)
-        self.assertEqual([pid_alive(pid) for pid in pids], [False, False])
-        self.assertEqual(self.left_behind(), [])
+        self._assert_all_gone()
 
 
 # ---------------------------------------------------------------------------
