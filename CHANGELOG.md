@@ -97,6 +97,12 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 - `tests/test_opencode_stub.py` runs `fathom run` with the real opencode against a scripted model
   server. It is skipped unless `FATHOM_TEST_OPENCODE_BINARY` and `FATHOM_TEST_STUB_ROOT` are set.
 
+### Fixed
+
+- `/fathom:smoke`, the MCP `smoke` tool, the skill and the authoring guide no longer say that
+  `fathom smoke` spends "a few cents": they state $3.90 at most with retries and `--max-run-usd`,
+  and the MCP tool says that it takes no ceiling (FATH-B95).
+
 ## [0.14.0] - 2026-12-07
 
 A minor release: `fathom smoke` and the acceptance harness gain a `--max-run-usd` option, and an added

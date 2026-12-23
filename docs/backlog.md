@@ -281,14 +281,6 @@ process, not change, and now sits in the published changelog. Held by policy D8 
 Releasing step 1 of CONTRIBUTING reads, in place of such sentences; the row displaces the
 changelog text.
 
-**FATH-B95 — Three surfaces still say smoke spends "a few cents".** *(S)*
-Smoke's worst case is $3.90 with retries since 0.14.0 (FATH-B88), and `CONTRIBUTING.md` and both
-READMEs state it, but `commands/smoke.md`, the MCP server (`mcp/fathom_server.py`, `mcp/README.md`)
-and the skill (`skills/fathom-eval/SKILL.md`, the authoring guide's command list) still say "a few
-cents". They were left in 0.14.0 because a change under `commands/`, `mcp/` or `skills/` needs the
-paid fresh-agent acceptance run before its release. Change: state smoke's worst case and
-`--max-run-usd` on those surfaces, in a release that runs that acceptance.
-
 ## Retire or fold
 
 Each candidate names its replacement.
@@ -464,3 +456,4 @@ is the whole record.
 | FATH-B73 | Moot: FATH-B36 retired the strategy whose engine checks it described. | 0.13.0 |
 | FATH-B74 | Moot: FATH-B36 retired the strategy whose engine checkout it described. | 0.13.0 |
 | FATH-B88 | `fathom smoke` prints its worst case with retries and its spend and refuses a lower `--max-run-usd`; the acceptance harness prices one smoke run in its worst case, refuses a lower `--max-run-usd`, sums what the subjects spent and records `smoke_cost_usd` in `verdict.json`. | 0.14.0 |
+| FATH-B95 | The command, the MCP server, the skill and the authoring guide state smoke's worst case and `--max-run-usd` in place of "a few cents". | Unreleased |
