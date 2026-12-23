@@ -2145,7 +2145,8 @@ class StopVerbTests(unittest.TestCase):
         from fathom.runlock import RunLock
 
         lock = RunLock("stopme", lock_root=self.lock_root, label="test run")
-        lock.acquire(timeout_s=5.0, poll_s=0.02)
+        # The lock is free: the bound is only there against a hang.
+        lock.acquire(timeout_s=60.0, poll_s=0.02)
         self.addCleanup(lock.release)
         return lock
 

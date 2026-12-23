@@ -21,7 +21,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 import warnings
 from pathlib import Path
@@ -29,6 +28,9 @@ from typing import ClassVar
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from held_child import HeldChild, first_wait_ends
 
 from fathom import ledger
 from fathom.adapters import opencode_cli, registry
@@ -1802,18 +1804,19 @@ seen = {"argv": sys.argv, "names": sorted(os.environ), "content": content, "prox
 sys.stdout.buffer.write((here / "replay").read_bytes())
 """
 
-FAKE_SLEEPER = """\
-import os, pathlib, subprocess, sys, time
+# Says what it has to say, then starts the child the test holds and stays as long as it does.
+FAKE_THAT_STAYS = """\
+import json, os, pathlib, subprocess, sys
+here = pathlib.Path(__file__)
 version = sys.argv[1:] == ["--version"]
-if version and not pathlib.Path(__file__).with_name("version-hangs").exists():
+if version and not here.with_name("version-hangs").exists():
     print("opencode v2.2.5")
     sys.exit()
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
-pathlib.Path(__file__).with_name("pids").write_text(f"{os.getpid()} {child.pid}")
 if not version:
     sys.stdout.write(pathlib.Path("replay").read_text(encoding="utf-8"))
     sys.stdout.flush()
-time.sleep(120)
+here.with_name("pid").write_text(str(os.getpid()))
+subprocess.Popen(json.loads(here.with_name("child.json").read_text())).wait()
 """
 
 
@@ -1825,7 +1828,9 @@ class TestRealProcess(OpencodeCase):
         self.script = self.root / "fake" / "opencode.py"
         self.script.parent.mkdir()
 
-    def _execute(self, script: str, replay: bytes, scenario=None, prompt="x"):
+    def _execute(self, script: str, replay: bytes, scenario=None, prompt="x", around=None):
+        """One call of *scenario*; *around*, given the arguments of each process that is started,
+        may give a context to run it in."""
         self.script.write_text(script, encoding="utf-8")
         (self.workspace / "replay").write_bytes(replay)
         scenario = scenario or arm()
@@ -1833,7 +1838,8 @@ class TestRealProcess(OpencodeCase):
         def _spawn(argv, **kw):
             self.assertEqual(argv[0], str(self.binary))
             command = [sys.executable, "-B", str(self.script), *argv[1:]]
-            return opencode_cli.opencode_spawn(command, **kw)
+            with (around and around(argv[1:])) or contextlib.nullcontext():
+                return opencode_cli.opencode_spawn(command, **kw)
 
         return self.run_arm(_spawn, scenario, prompt=prompt)
 
@@ -1841,21 +1847,36 @@ class TestRealProcess(OpencodeCase):
         default = OpencodeCliRunner.__init__.__kwdefaults__["spawn"]
         self.assertIs(default, opencode_cli.opencode_spawn)
 
-    def _assert_all_gone(self) -> None:
-        pids = [int(p) for p in self.script.with_name("pids").read_text().split()]
-        self.assertEqual(len(pids), 2)
-        deadline = time.monotonic() + 10
-        while any(map(pid_alive, pids)) and time.monotonic() < deadline:
-            time.sleep(0.2)
-        self.assertEqual([pid_alive(pid) for pid in pids], [False, False])
+    def _execute_past_its_limit(self, ends: str, replay: bytes, scenario=None):
+        """The record of a call whose process with the first argument *ends* stays until its time
+        limit, reached once its child runs, and the limits it was given. Nothing of it is left."""
+        child = HeldChild()
+        self.addCleanup(child.close)
+        self.script.with_name("child.json").write_text(json.dumps(child.argv), encoding="utf-8")
+        limits: list[float | None] = []
+
+        @contextlib.contextmanager
+        def _around(arguments):
+            if arguments[0] != ends:
+                yield
+                return
+            with first_wait_ends(child, subprocess.TimeoutExpired) as asked:
+                try:
+                    yield
+                finally:
+                    limits.extend(asked)
+
+        record = self._execute(FAKE_THAT_STAYS, replay, scenario, around=_around)
+        self.assertTrue(child.stopped(), "the process's child outlived the call")
+        self.assertFalse(pid_alive(int(self.script.with_name("pid").read_text())))
         self.assertEqual(self.left_behind(), [])
+        return record, limits
 
     def test_a_version_that_never_comes_is_bounded_and_leaves_no_process(self):
         self.script.with_name("version-hangs").touch()
-        with mock.patch.object(opencode_cli, "_VERSION_TIMEOUT_S", 2.0):
-            record = self._execute(FAKE_SLEEPER, b"")
+        record, limits = self._execute_past_its_limit("--version", b"")
         self.assertIs(record.status, ExitStatus.INFRASTRUCTURE)
-        self._assert_all_gone()
+        self.assertEqual(limits, [60])
 
     def test_the_process_gets_the_command_the_prompt_and_the_environment(self):
         self.patch_env(
@@ -1894,13 +1915,11 @@ class TestRealProcess(OpencodeCase):
 
     def test_a_timeout_stops_the_whole_process_tree(self):
         replay = fixture("killed").encode()
-        limits = LimitsOverride(trial_timeout_s=2)
-        started = time.monotonic()
-        record = self._execute(FAKE_SLEEPER, replay, arm(limits=limits))
-        self.assertLess(time.monotonic() - started, 60)
+        scenario = arm(limits=LimitsOverride(trial_timeout_s=7))
+        record, limits = self._execute_past_its_limit("run", replay, scenario)
         self.assertIs(record.status, ExitStatus.TIMEOUT)
-        self.assertEqual((record.duration_s, record.tokens_in), (2.0, 1))
-        self._assert_all_gone()
+        self.assertEqual((record.duration_s, record.tokens_in), (7.0, 1))
+        self.assertEqual(limits, [7])
 
 
 # ---------------------------------------------------------------------------
