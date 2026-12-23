@@ -249,7 +249,7 @@ def _left_out_note(mounts: Sequence[str]) -> str:
     ``__pycache__`` is not named: no plugin needs it, and naming it would send a
     reader after the wrong cause.
     """
-    from fathom.adapters.claude_cli import _STAGE_SKIP
+    from fathom.adapters.staging import _STAGE_SKIP
 
     notes = []
     for mount in mounts:

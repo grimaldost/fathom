@@ -58,7 +58,7 @@ enforcement table (`docs/specs/2026-06-10-fathom-v1-build.md`) says how each is 
     outputs only. Cost data joins after scoring.
   - *The environment.* A trial's agent and gate commands receive no
     `FATHOM_*` variable, not the launch directory (`PWD`, `OLDPWD`), and no variable whose
-    value names the data root. `without_harness_vars` in `src/fathom/adapters/claude_cli.py`
+    value names the data root. `without_harness_vars` in `src/fathom/adapters/isolation.py`
     strips the names and then calls `withhold_hidden_dirs`, which drops any variable naming a
     directory registered with `hidden_from_children` and removes PATH entries inside one;
     `_running_in` in `cli.py` registers the data root and any path option for the length of
@@ -69,11 +69,11 @@ enforcement table (`docs/specs/2026-06-10-fathom-v1-build.md`) says how each is 
     `FATHOM_STREAM_TAG` carries the arm's name. A scenario's `[env]` is applied after the
     reduction.
   - *The command line.* A trial's argv names per-spawn copies of the arm's `[context]` and
-    `[plugins]` files (`stage_arm_files`, `ClaudeCliRunner(stage_files=True)`), not the
-    declared paths. The arming probe (`armingprobe.py`) and `fathom smoke` spawn the same
-    way.
-  - *Gates.* Gate commands run through `run_shell_bounded`, which stops the shell's process
-    tree on a timeout. The fix prompt quotes each gate command as written, placeholders not
+    `[plugins]` files (`stage_arm_files` in `adapters/staging.py`,
+    `ClaudeCliRunner(stage_files=True)`), not the declared paths. The arming probe
+    (`armingprobe.py`) and `fathom smoke` spawn the same way.
+  - *Gates.* Gate commands run through `run_shell_bounded` (`adapters/process.py`), which
+    stops the shell's process tree on a timeout. The fix prompt quotes each gate command as written, placeholders not
     filled in, and the gate's output through `mask_gate_text`: the task directory becomes
     `${task_dir}` and each registered directory `<withheld>`, in every spelling, relative to
     the workspace included. Whatever a gate command creates in the workspace is removed when
@@ -129,7 +129,7 @@ taskbank → scenario (resolve + config_hash) → Runner (claude-cli adapter) �
 | `home.py` | Finding the data root (`--home`, `FATHOM_HOME`, walking up, the working directory) and `fathom init`. Standard library only, and loaded by path by the MCP server. |
 | `taskbank.py` | Loading `bank.toml` and `task.toml`; staging `fixtures/` into a git workspace; fixture fingerprints. |
 | `scenario.py` | Parsing arm TOML, resolving it, and computing `config_hash` and its preimage. |
-| `adapters/` | The `Runner` protocol and the `claude` CLI adapter: isolation (the spawn environment, and the directories withheld from every child), per-spawn copies of an arm's files, command line, stream parsing, retries, classifying auth and usage-limit failures as infrastructure. |
+| `adapters/` | The `Runner` protocol (`base.py`) and the `claude` CLI adapter (`claude_cli.py`): its isolated configuration and spawn environment, command line, stream parsing, retries, classifying auth and usage-limit failures as infrastructure. Beside it, what does not depend on that CLI: `isolation.py` (the environment a child gets and the directories withheld from every child), `process.py` (the subprocess boundary, process trees, temporary-directory removal) and `staging.py` (per-spawn copies of an arm's files). |
 | `strategies/` | `single-session`, `gated-session` / `gated-review`, `reprompt-session`. The set of names is `KNOWN_STRATEGIES`; `series` was retired in 0.13.0. |
 | `grading/verifier.py` | The result view and the verifier subprocess. `grading/judge.py` is a pairwise judge that `fathom run` does not call. |
 | `validate.py` | The bank-validation checks behind `fathom validate` and the pre-spend gate. |

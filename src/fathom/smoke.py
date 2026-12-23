@@ -75,7 +75,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TextIO
 
 from fathom.adapters.base import ExitStatus
-from fathom.adapters.claude_cli import ClaudeCliRunner, cleanup_dir, make_isolated_config
+from fathom.adapters.claude_cli import ClaudeCliRunner, make_isolated_config
+from fathom.adapters.process import cleanup_dir
 from fathom.credentials import (
     _CRED_EXPIRES_AT,
     _CRED_REFRESH_EXPIRES_AT,
@@ -88,7 +89,7 @@ from fathom.scenario import LimitsOverride, ResolvedScenario, ToolsConfig
 
 if TYPE_CHECKING:
     from fathom.adapters.base import RunRecord
-    from fathom.adapters.claude_cli import Spawn
+    from fathom.adapters.process import Spawn
 
 # Cheap, fast defaults for the real spawns — the smoke gate proves isolation, not
 # capability, so it uses a small model, low effort, few turns, and a low budget.
