@@ -20,6 +20,7 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 from fathom.adapters.claude_cli import make_claude_runner
+from fathom.adapters.opencode_cli import arm_refusal, make_opencode_runner, opencode_preflight
 from fathom.armingprobe import RealArmingProbe
 from fathom.smoke import RealProbes
 
@@ -64,6 +65,9 @@ class AdapterSpec:
     make_smoke_probes: Callable[..., SmokeProbes] | None = None
     # The rule that limits which model providers the adapter's arms may name, if any.
     provider_rule: str | None = None
+    # (scenario) -> why the adapter cannot run it as declared, or None. For what the arm file
+    # alone shows and a table's presence does not, such as a tool name the adapter does not have.
+    arm_refusal: Callable[[ResolvedScenario], str | None] | None = None
 
 
 ADAPTERS: dict[str, AdapterSpec] = {
@@ -79,6 +83,18 @@ ADAPTERS: dict[str, AdapterSpec] = {
         make_arming_probe=RealArmingProbe,
         make_smoke_probes=RealProbes,
         provider_rule=None,
+    ),
+    "opencode-cli": AdapterSpec(
+        name="opencode-cli",
+        make_runner=make_opencode_runner,
+        supports=frozenset({"context", "env"}),
+        # opencode takes no spending cap; its arms run only against loopback providers.
+        enforces_spawn_cap=False,
+        default_spawn_cap_usd=None,
+        needs_claude_seat=False,
+        preflight=opencode_preflight,
+        provider_rule="loopback-only",
+        arm_refusal=arm_refusal,
     ),
 }
 
@@ -133,10 +149,11 @@ def refusal(scenario: ResolvedScenario) -> str | None:
             f"scenario '{scenario.name}' has a tool rule that is not a string in [tools]: "
             f"{', '.join(not_strings)}"
         )
-    supports = ADAPTERS[scenario.adapter].supports
+    spec = ADAPTERS[scenario.adapter]
+    supports = spec.supports
     unsupported = [table for table in declared_tables(scenario) if table not in supports]
     if not unsupported:
-        return None
+        return spec.arm_refusal(scenario) if spec.arm_refusal is not None else None
     return (
         f"scenario '{scenario.name}' declares {', '.join(unsupported)}, which adapter "
         f"'{scenario.adapter}' does not support; supported: "
