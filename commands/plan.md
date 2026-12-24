@@ -23,7 +23,7 @@ Plan a fathom eval matrix without spawning or spending anything.
 3. Report the arm names the plan printed (each arm shows its name and config_hash
    prefix to distinguish forks from pools), the trial count (and how many are
    already done), and the USD ceiling: the planned trials of adapters that enforce a
-   per-spawn cap × the cap in force (`--max-spawn-usd` if given, else $5). When arms of
+   per-spawn cap × the cap in force (`--max-spawn-usd` if given, else USD 5). When arms of
    an adapter without a cap are planned, the figure is followed by
    `(leaves out N trials without a cap)`, and a line of its own names each such adapter:
    `opencode-cli arms: no per-spawn cap is enforced; this release runs them only against

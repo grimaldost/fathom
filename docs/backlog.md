@@ -463,3 +463,4 @@ is the whole record.
 | FATH-B74 | Moot: FATH-B36 retired the strategy whose engine checkout it described. | 0.13.0 |
 | FATH-B88 | `fathom smoke` prints its worst case with retries and its spend and refuses a lower `--max-run-usd`; the acceptance harness prices one smoke run in its worst case, refuses a lower `--max-run-usd`, sums what the subjects spent and records `smoke_cost_usd` in `verdict.json`. | 0.14.0 |
 | FATH-B95 | The command, the MCP server, the skill and the authoring guide state smoke's usual cost (a few cents) and the most it can spend ($3.90), where they said "a few cents" alone; `--max-run-usd` is given as optional, and the MCP tool as taking no ceiling. | 0.15.0 |
+| FATH-B97 | The commands and the skill write dollar amounts as "USD 3.90", since Claude Code replaces `$0`, `$1` and so on in their text with the arguments of the call; a test refuses a `$` before a digit there unless it is escaped. | Unreleased |

@@ -56,7 +56,7 @@ Tell the user before and while running:
   every arm). `--interleave` changes the order only, not which trials are bought.
   `--tasks ID[,ID...]` restricts the run to named tasks,
   the way to buy a small screen first. `--max-spawn-usd USD` is the cap for each
-  **spawn** (default $5), not a run total; a trial makes one spawn, or several in
+  **spawn** (default USD 5), not a run total; a trial makes one spawn, or several in
   a gated or reprompt arm, each under the cap. Raising it loosens the runaway guard and raises the printed
   ceiling to match. `--max-run-usd USD` stops this invocation between trials once
   it has spent that much (exit 14).

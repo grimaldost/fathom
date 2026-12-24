@@ -139,7 +139,7 @@ fathom validate <bank> [--strict]
 # 2. Free: arms, trial count, worst-case USD ceiling, resume state. Spawns nothing.
 fathom run <bank> --dry-run [--repeats K] [--scenarios-dir DIR]
 
-# 3. A few cents as a rule, $3.90 at the very most: the real-spawn go/no-go gate. Expect
+# 3. A few cents as a rule, USD 3.90 at the very most: the real-spawn go/no-go gate. Expect
 #    "SMOKE RESULT: ALL PASS". It checks this machine, not the bank, and is not part of the
 #    measurement's ceiling, which the plan prints. It reads no data root.
 #    Optional: --max-run-usd USD, 3.90 or more, states a ceiling for it.
@@ -187,7 +187,7 @@ After a run, keep the data root's derived records current:
 ## Cost, and when not to run
 
 - The plan's ceiling is **planned trials × the per-spawn cap in force**
-  (`--max-spawn-usd` if given, else $5). It is a worst case, not an estimate. Arms whose adapter
+  (`--max-spawn-usd` if given, else USD 5). It is a worst case, not an estimate. Arms whose adapter
   enforces no cap (`opencode-cli`) are left out of it: the plan says beside the figure how many
   trials that is, and names the adapter on a line of its own.
 - **The `expected:` line** under the plan's `planned:` line is the estimate: what a trial
