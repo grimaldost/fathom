@@ -6,6 +6,11 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-23
+
+A patch release: it fixes one defect in the text of the plugin's commands and skill, and adds no
+option, command or ledger field.
+
 ### Fixed
 
 - The `/fathom:plan`, `/fathom:run` and `/fathom:smoke` commands and the `fathom-eval` skill write
