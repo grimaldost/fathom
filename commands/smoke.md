@@ -14,8 +14,8 @@ paid matrix, and again when resuming one later.
    development tools into the plugin's environment, and `--frozen` uses the
    plugin's lock file as shipped instead of rewriting it. Do not pass `--home`.
 2. A clean run ends with **`SMOKE RESULT: ALL PASS (n/n checks)`** and exits 0. It
-   usually spends a few cents ($0.03 measured on 2026-12-23) on tiny real spawns;
-   the most it can spend is $3.90, if every spawn hits its cap and is retried.
+   usually spends a few cents (USD 0.03 measured on 2026-12-23) on tiny real spawns;
+   the most it can spend is USD 3.90, if every spawn hits its cap and is retried.
    `--max-run-usd USD` is optional: it states that ceiling, so give 3.90 or more.
    Report the result line and, on any
    failure, the failing or skipped check: a skipped check proved nothing and keeps

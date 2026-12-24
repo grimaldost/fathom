@@ -6,6 +6,12 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- The `/fathom:plan`, `/fathom:run` and `/fathom:smoke` commands and the `fathom-eval` skill write
+  amounts as "USD 3.90". Claude Code replaces `$0`, `$1` and so on in that text with the arguments
+  of the call, so `/fathom:smoke --max-run-usd 3.90` corrupted the price written `$0.03` (FATH-B97).
+
 ## [0.15.0] - 2026-12-23
 
 A minor release: fathom gains a second adapter, `opencode-cli`, and run rows of its arms carry new

@@ -18,6 +18,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
 from collections.abc import Callable
@@ -426,6 +427,32 @@ def test_plugin_invokes_fathom_as_module_not_console_script() -> None:
         assert "uv run fathom " not in text, f"{path.name} invokes the SAC-blocked console script"
     server = (_ROOT / "mcp" / "fathom_server.py").read_text(encoding="utf-8")
     assert "fathom_command(" in server, "the MCP server must build its argv with fathom_command"
+
+
+def test_no_command_or_skill_text_holds_a_bare_dollar_amount() -> None:
+    # Claude Code replaces $0, $1, ... in the text of a plugin's commands and skills with the
+    # arguments of the call, so "$0.03" reaches the model as something else. A single
+    # backslash directly before the $ keeps it literal; a doubled one does not.
+    # https://code.claude.com/docs/en/skills, "Available string substitutions".
+    placeholder = re.compile(r"(?<!(?<!\\)\\)\$[0-9]")
+    assert placeholder.search("costs $3") and placeholder.search("costs \\\\$3")
+    assert not placeholder.search("costs \\$3, USD 3, $ARGUMENTS")
+
+    substituted = [
+        *sorted((_ROOT / "commands").glob("*.md")),
+        *sorted((_ROOT / "skills").rglob("SKILL.md")),
+    ]
+    assert {p.parent.name for p in substituted} >= {"commands", "fathom-eval"}
+    found = [
+        f"{path.relative_to(_ROOT).as_posix()}:{number}: {line.strip()}"
+        for path in substituted
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1)
+        if placeholder.search(line)
+    ]
+    assert not found, (
+        'Claude Code substitutes these as call arguments; write an amount as "USD 0.03":\n'
+        + "\n".join(found)
+    )
 
 
 if __name__ == "__main__":
