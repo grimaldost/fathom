@@ -225,10 +225,12 @@ A release is a metadata-only commit on its own branch, merged through a pull req
 
 1. For a release that changes `commands/`, `skills/`, `mcp/` or the authoring guide, run
    the fresh-agent acceptance test on the release branch before merging:
-   `uv run python tools/agent_acceptance.py --preflight-only --data-root DIR`, then
-   `--scenarios S1,S3,S2`. Record its verdict in the release PR. It needs a working
-   Claude login and spends money; link [`docs/agent-acceptance.md`](docs/agent-acceptance.md)
-   and its Cost section for the caps.
+   `uv run python tools/agent_acceptance.py --plugin-dir . --data-root DIR --preflight-only`,
+   then the same command with `--scenarios S1,S3,S2` in place of `--preflight-only`.
+   `--plugin-dir .` loads the plugin from the release branch; without it the subjects get the
+   installed copy, the previous release. Record its verdict in the release PR. It needs a
+   working Claude login and spends money: at most $0.20 for the preflight and about $19.40 for
+   the scenarios ([`docs/agent-acceptance.md`](docs/agent-acceptance.md), Cost).
 2. Roll `[Unreleased]` into a dated `## [X.Y.Z] - YYYY-MM-DD` heading, and state the bump
    class and the reason for it in the heading's prose. Set the version on every
    `docs/backlog.md` line that says the release closed something as "Unreleased";

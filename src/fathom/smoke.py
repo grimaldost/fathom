@@ -706,9 +706,10 @@ def _run_smoke(
         return [live, access]
 
     results += _guard("credential pre-flight", _credential)
-    # The one check that stops the gate: a spawn under an expired access token would spend
-    # the seat's refresh token (T53b), so nothing below it runs.
-    if any(r.name == ACCESS_TOKEN_CHECK and not r.ok and not r.skipped for r in results):
+    # Whatever made it fail stops the gate: spawns under a dead credential prove nothing and
+    # are paid for (FATH-B99), and one under an expired access token would also spend the
+    # seat's refresh token (T53b).
+    if not all(r.ok for r in results):
         code = _report(results, _out)
         print("REFUSING TO SMOKE: no spawn was started.", file=_out)
         return code
@@ -774,22 +775,37 @@ def _run_smoke(
 def _spend_line(probes: SmokeProbes) -> str:
     """What the spawns cost, said as completely as the probes can say it.
 
-    The runner keeps only the last attempt's cost of a retried spawn, so a figure over more
-    attempts than spawns is a floor, and probes that cannot name a spend say so.
+    The figure sums the records the spawns left. The runner keeps only the last attempt's
+    record of a retried spawn, and a spawn that raised leaves none, so in either case, or when
+    a planned spawn never started, the figure is a floor and the line says why. Probes that
+    cannot name a spend say so; ones that report no counts are taken to have run the plan.
     """
-    spawns = len(SMOKE_SPAWN_CAPS_USD)
+    planned = len(SMOKE_SPAWN_CAPS_USD)
+
+    def _count(name: str, default: int) -> int:
+        count = getattr(probes, name, None)
+        return count() if callable(count) else default
+
     spent_fn = getattr(probes, "spent_usd", None)
     spent = spent_fn() if callable(spent_fn) else None
     if spent is None:
         return "SMOKE SPEND: not reported"
-    attempts_fn = getattr(probes, "spawn_attempts", None)
-    attempts = attempts_fn() if callable(attempts_fn) else spawns
-    if attempts > spawns:
+    ran = _count("spawns_run", planned)
+    attempts = _count("spawn_attempts", ran)
+    unrecorded = ran - _count("spawns_recorded", ran)
+    why = []
+    if ran < planned:
+        why.append(f"{planned} planned")
+    if attempts > ran:
+        why.append("a retried attempt's spend is not reported")
+    if unrecorded > 0:
+        why.append(f"{unrecorded} spawn{'' if unrecorded == 1 else 's'} left no record")
+    if why:
         return (
-            f"SMOKE SPEND: at least ${spent:.2f} over {attempts} attempts of {spawns} spawns "
-            "(a retried attempt's spend is not reported)"
+            f"SMOKE SPEND: at least ${spent:.2f} over {attempts} attempts of {ran} spawns "
+            f"({'; '.join(why)})"
         )
-    return f"SMOKE SPEND: ${spent:.2f} over {spawns} spawns"
+    return f"SMOKE SPEND: ${spent:.2f} over {ran} spawns"
 
 
 def _report(results: list[SmokeResult], _out: TextIO, *, spend_line: str | None = None) -> int:
@@ -1015,6 +1031,7 @@ class RealProbes:
         # kept here, where every call passes.
         self._records: list[RunRecord] = []
         self._attempts = 0
+        self._spawns_run = 0
 
     def spent_usd(self) -> float | None:
         """The summed ``cost_usd_est`` of every record the spawns produced, the two mount
@@ -1030,6 +1047,15 @@ class RealProbes:
         """How many times the subprocess boundary was called, every attempt of every spawn,
         the injection and mount spawns' included."""
         return self._attempts
+
+    def spawns_run(self) -> int:
+        """How many of the spawns reached the subprocess boundary, however often each tried."""
+        return self._spawns_run
+
+    def spawns_recorded(self) -> int:
+        """How many spawns left the record whose cost :meth:`spent_usd` sums; one that raised
+        left none."""
+        return len(self._records)
 
     def _keep(self, record: RunRecord) -> RunRecord:
         self._records.append(record)
@@ -1065,8 +1091,13 @@ class RealProbes:
 
             inner = _subprocess_spawn
 
+        first = True
+
         def _counting_spawn(argv, *, input, timeout, env, cwd):  # type: ignore[no-untyped-def]
+            nonlocal first
             self._attempts += 1
+            self._spawns_run += first
+            first = False
             return inner(argv, input=input, timeout=timeout, env=env, cwd=cwd)
 
         return _counting_spawn

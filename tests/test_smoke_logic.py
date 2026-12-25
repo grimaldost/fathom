@@ -842,16 +842,43 @@ class TestRunSmoke(unittest.TestCase):
     # -- The hollow checks, and the headline that hid them ---------------
 
     def test_a_dead_credential_refuses_before_anything_else(self):
-        dead = _live_credential(
-            at=_NOW_S,
-            expires_at_ms=int((_NOW_S - 86400) * 1000),
-            refresh_expires_at_ms=int((_NOW_S - 3600) * 1000),
-        )
-        code, output = self._run(StubProbes(credential=dead), now_s=_NOW_S)
+        # The access token is alive: an expired one stopped the gate on its own already.
+        dead = _live_credential(at=_NOW_S, refresh_expires_at_ms=int((_NOW_S - 3600) * 1000))
+        probes = StubProbes(credential=dead)
+        code, output = self._run(probes, now_s=_NOW_S)
         self.assertEqual(code, 1)
         self.assertIn("re-authenticate", output.lower())
-        # Check 0: the credential verdict is available to everything after it.
-        self.assertLess(output.index("credential"), output.index("isolated config"))
+        self.assertEqual(probes.calls, ["credential"])
+        self.assertNotIn("isolated config", output)
+
+    def test_any_failed_credential_check_stops_the_gate_before_any_spawn(self):
+        """Six paid spawns used to start on a credential the free check had just failed; only
+        an expired access token stopped them (FATH-B99)."""
+
+        def ms(left_s):
+            return int((_NOW_S + left_s) * 1000)
+
+        reasons = {
+            "expired refresh token": _live_credential(at=_NOW_S, refresh_expires_at_ms=ms(-3600)),
+            "refresh token about to expire": _live_credential(
+                at=_NOW_S, refresh_expires_at_ms=ms(1)
+            ),
+            "no credential file": _live_credential(found=False),
+            "unreadable file": _live_credential(readable=False),
+            "neither timestamp": _live_credential(expires_at_ms=None, refresh_expires_at_ms=None),
+            "expired access token": _live_credential(at=_NOW_S, expires_at_ms=ms(-60)),
+        }
+        probes = {name: StubProbes(credential=c) for name, c in reasons.items()}
+        probes["the check itself raised"] = StubProbes(raise_on={"credential"})
+        for name, probe in probes.items():
+            with self.subTest(reason=name):
+                code, output = self._run(probe, now_s=_NOW_S)
+                self.assertEqual(code, 1)
+                self.assertEqual(probe.calls, ["credential"])
+                self.assertEqual(
+                    output.splitlines()[-1], "REFUSING TO SMOKE: no spawn was started."
+                )
+                self.assertNotIn("SMOKE PLAN", output)
 
     def test_a_dead_spawn_does_not_let_the_two_liveness_checks_pass(self):
         """A dead spawn must not let the liveness checks pass."""
@@ -1242,6 +1269,45 @@ class TestRealProbesSpend(unittest.TestCase):
             "SMOKE SPEND: at least $0.06 over 7 attempts of 6 spawns "
             "(a retried attempt's spend is not reported)",
             out.getvalue(),
+        )
+
+    def _spend_line_of_a_run(self, spawn):
+        probes = self._probes(spawn)
+        out = io.StringIO()
+        with mock.patch.object(probes, "credential_status", return_value=_live_credential()):
+            run_smoke(probes, out=out)
+        (line,) = [ln for ln in out.getvalue().splitlines() if ln.startswith("SMOKE SPEND")]
+        return line
+
+    def test_a_spawn_that_raised_makes_the_figure_a_floor(self):
+        """One retried attempt and one mount spawn that raised come to six attempts, which read
+        as a full total over six spawns (FATH-B100). The mount control never starts then."""
+        calls = []
+        ordinary = self._spawn(calls, first_fails=True)
+
+        def _spawn(argv, **kw):
+            if "--plugin-dir" in argv:
+                calls.append(list(argv))
+                raise OSError("the CLI could not be started")
+            return ordinary(argv, **kw)
+
+        self.assertEqual(
+            self._spend_line_of_a_run(_spawn),
+            "SMOKE SPEND: at least $0.04 over 6 attempts of 5 spawns (6 planned; a retried "
+            "attempt's spend is not reported; 1 spawn left no record)",
+        )
+
+    def test_a_spawn_that_never_started_is_not_counted_as_run(self):
+        """A spawn whose workspace could not be made crossed no subprocess boundary."""
+        probes = self._probes(self._spawn([]))
+        out = io.StringIO()
+        with (
+            mock.patch.object(probes, "credential_status", return_value=_live_credential()),
+            mock.patch.object(probes, "memory_spawn", side_effect=OSError("disk full")),
+        ):
+            run_smoke(probes, out=out)
+        self.assertIn(
+            "SMOKE SPEND: at least $0.05 over 5 attempts of 5 spawns (6 planned)", out.getvalue()
         )
 
     def test_with_no_spawn_given_the_real_subprocess_boundary_is_counted(self):

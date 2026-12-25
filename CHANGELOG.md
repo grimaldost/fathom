@@ -13,6 +13,13 @@ versions are not part of this repository's history. Tags start at 0.8.0.
   `fathom smoke --max-run-usd`, and the acceptance harness's `--budget-usd` and `--max-run-usd`.
   `fathom run --max-run-usd nan` (or `inf`) was accepted and then never halted, so the paid matrix
   ran with no ceiling (FATH-B98).
+- `fathom smoke` starts no spawn when its free credential check fails, whatever the reason: a dead
+  or nearly expired refresh token, a missing or unreadable file, or a check that raised. Only an
+  expired access token stopped it before, so the gate started up to $3.90 of spawns that could not
+  authenticate (FATH-B99).
+- `SMOKE SPEND` says "at least" when a planned spawn left no record or never started, as it did for
+  a retried attempt, and counts the spawns that ran. One retry and one spawn that raised used to
+  read as a full total over six spawns (FATH-B100).
 
 ## [0.15.1] - 2026-12-23
 
