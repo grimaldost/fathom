@@ -842,14 +842,14 @@ class TestRunSmoke(unittest.TestCase):
     # -- The hollow checks, and the headline that hid them ---------------
 
     def test_a_dead_credential_refuses_before_anything_else(self):
-        dead = _live_credential(
-            at=_NOW_S,
-            expires_at_ms=int((_NOW_S - 86400) * 1000),
-            refresh_expires_at_ms=int((_NOW_S - 3600) * 1000),
-        )
-        code, output = self._run(StubProbes(credential=dead), now_s=_NOW_S)
+        # The access token is alive: an expired one stopped the gate on its own already.
+        dead = _live_credential(at=_NOW_S, refresh_expires_at_ms=int((_NOW_S - 3600) * 1000))
+        probes = StubProbes(credential=dead)
+        code, output = self._run(probes, now_s=_NOW_S)
         self.assertEqual(code, 1)
         self.assertIn("re-authenticate", output.lower())
+        self.assertEqual(probes.calls, ["credential"])
+        self.assertNotIn("isolated config", output)
 
     def test_any_failed_credential_check_stops_the_gate_before_any_spawn(self):
         """Six paid spawns used to start on a credential the free check had just failed; only
