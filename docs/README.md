@@ -11,7 +11,7 @@ Map of the engine's documentation. Start elsewhere for everyday use:
   discriminate, and the checklist before the first paid run).
 - [`examples/data-root/`](../examples/data-root/) — a complete example data root, explained
   file by file.
-- [`CLAUDE.md`](../CLAUDE.md) — for agents working on the engine: architecture, invariants,
+- [`AGENTS.md`](../AGENTS.md) — for agents working on the engine: architecture, invariants,
   the data-root contract.
 - [`CONTRIBUTING.md`](../CONTRIBUTING.md) — setup, the gate list, hooks, releases.
 

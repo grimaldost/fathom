@@ -22,7 +22,7 @@ dependency to the core without an ADR.
 ## Gates
 
 All of these must pass before a commit. This is the one gate list: `README.md` and
-`CLAUDE.md` point here rather than repeat it. CI runs the same checks, from two places: the
+`AGENTS.md` point here rather than repeat it. CI runs the same checks, from two places: the
 shared pipeline that railform writes from this repository's frame (`railform.toml`; see
 [CI](#ci)), and the engine checks in `.github/workflows/ci.yml`. A change to the gates is made
 there and here.
@@ -174,7 +174,7 @@ the other. The check is `railform changelog-gate`, run by the `changelog` job.
 
 A change must not break these. The first three have an ADR under `docs/adr/`; the build
 spec's enforcement table (`docs/specs/2026-06-10-fathom-v1-build.md`) says how each is
-checked. [`CLAUDE.md`](CLAUDE.md) describes them with the modules that hold them.
+checked. [`AGENTS.md`](AGENTS.md) describes them with the modules that hold them.
 
 - **Append-only ledger (ADR-0002).** No code path rewrites or deletes a ledger line; reports
   regenerate from the ledger; invalid runs are archived, never deleted. New row fields are
@@ -188,7 +188,7 @@ checked. [`CLAUDE.md`](CLAUDE.md) describes them with the modules that hold them
   variable (`PWD`, `OLDPWD`) and no variable whose value names the data root (`PATH` loses
   only its entries there), and each trial spawn is given staged copies of the arm's
   `[context]` and `[plugins]` files, so its command line names no path in the data root.
-  `CLAUDE.md` names the functions that do this.
+  `AGENTS.md` names the functions that do this.
 - **Spawn isolation (ADR-0004).** Spawns run with a credential-only temporary
   `CLAUDE_CONFIG_DIR`, headless default-deny and explicit allow lists, never
   `bypassPermissions` or `--dangerously-skip-permissions`. All model calls go through
