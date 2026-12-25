@@ -34,6 +34,7 @@ EXEMPT = frozenset(
         "README.md",
         "README-plugin.md",
         "CONTRIBUTING.md",
+        "AGENTS.md",
         "CLAUDE.md",
         "LICENSE",
         "uv.lock",
