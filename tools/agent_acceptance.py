@@ -69,6 +69,7 @@ from fathom.credentials import (
     read_credential_status,
     write_back_to_seat,
 )
+from fathom.dollars import dollars
 from fathom.smoke import (
     assert_access_token_unexpired,
     forge_claude_shim,
@@ -3444,13 +3445,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--run-id", default=None, help="run id (default: a timestamp)")
     parser.add_argument(
         "--budget-usd",
-        type=float,
+        type=dollars,
         default=3.0,
         help="--max-budget-usd for each subject session (default: 3)",
     )
     parser.add_argument(
         "--max-run-usd",
-        type=float,
+        type=dollars,
         default=None,
         metavar="USD",
         help="refuse to start, with --dry-run too, when this is below the selection's worst "

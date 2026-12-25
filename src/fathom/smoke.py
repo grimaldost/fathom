@@ -85,6 +85,7 @@ from fathom.credentials import (
     WriteBack,
     read_credential_status,
 )
+from fathom.dollars import dollars
 from fathom.scenario import LimitsOverride, ResolvedScenario, ToolsConfig
 
 if TYPE_CHECKING:
@@ -1293,7 +1294,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument(
         "--max-run-usd",
-        type=float,
+        type=dollars,
         default=None,
         dest="max_run_usd",
         metavar="USD",
