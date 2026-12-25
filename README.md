@@ -243,7 +243,7 @@ with it. Details: [`README-plugin.md`](README-plugin.md).
 | [`skills/fathom-eval/reference/authoring.md`](skills/fathom-eval/reference/authoring.md) | Building a bank and its arms, end to end; it continues in `arming.md` and `bank-design.md` beside it. |
 | [`examples/`](examples/) | The example data root, explained file by file. |
 | [`README-plugin.md`](README-plugin.md) | The plugin, its commands and its MCP server. |
-| [`AGENTS.md`](AGENTS.md) | Guide for agents working on the engine: architecture, invariants, the data-root contract. `CLAUDE.md` only imports it. |
+| [`AGENTS.md`](AGENTS.md) | Guide for agents working on the engine: architecture, invariants, the data-root contract. `CLAUDE.md` imports it. |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Setup, the gates, hooks, releases. |
 | [`docs/README.md`](docs/README.md) | Map of the design specs, ADRs and development method. |
 
