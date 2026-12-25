@@ -470,6 +470,6 @@ is the whole record.
 | FATH-B88 | `fathom smoke` prints its worst case with retries and its spend and refuses a lower `--max-run-usd`; the acceptance harness prices one smoke run in its worst case, refuses a lower `--max-run-usd`, sums what the subjects spent and records `smoke_cost_usd` in `verdict.json`. | 0.14.0 |
 | FATH-B95 | The command, the MCP server, the skill and the authoring guide state smoke's usual cost (a few cents) and the most it can spend ($3.90), where they said "a few cents" alone; `--max-run-usd` is given as optional, and the MCP tool as taking no ceiling. | 0.15.0 |
 | FATH-B97 | The commands and the skill write dollar amounts as "USD 3.90", since Claude Code replaces `$0`, `$1` and so on in their text with the arguments of the call; a test refuses a `$` before a digit there unless it is escaped. | 0.15.1 |
-| FATH-B98 | One argument type for every dollar option of `fathom run`, `fathom smoke` and the acceptance harness: `nan`, an infinity and a negative amount are usage errors, where `--max-run-usd nan` used to run a matrix with no ceiling. | Unreleased |
-| FATH-B99 | `fathom smoke` starts no spawn when its credential check fails, for any reason. | Unreleased |
-| FATH-B100 | `SMOKE SPEND` is a floor ("at least") when a planned spawn left no record or never started, and counts the spawns that ran. | Unreleased |
+| FATH-B98 | One argument type for every dollar option of `fathom run`, `fathom smoke` and the acceptance harness: `nan`, an infinity and a negative amount are usage errors, where `--max-run-usd nan` used to run a matrix with no ceiling. | 0.15.2 |
+| FATH-B99 | `fathom smoke` starts no spawn when its credential check fails, for any reason. | 0.15.2 |
+| FATH-B100 | `SMOKE SPEND` is a floor ("at least") when a planned spawn left no record or never started, and counts the spawns that ran. | 0.15.2 |

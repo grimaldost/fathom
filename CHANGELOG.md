@@ -6,6 +6,12 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 
 ## [Unreleased]
 
+## [0.15.2] - 2026-12-25
+
+A patch release: it fixes three defects in how `fathom` guards a spend and reports it, and adds no
+option, command or ledger field. A dollar limit that is no amount (`nan`, an infinity or a negative
+number) was accepted before and is now a usage error.
+
 ### Fixed
 
 - Every dollar option refuses `nan`, an infinity and a negative amount, as a usage error and before
