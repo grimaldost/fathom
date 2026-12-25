@@ -358,7 +358,14 @@ PHRASES = re.compile(
 FLAG = re.compile(r"--no-engine-boundary|no_engine_boundary")
 FLAG_LITERALS = ('"--no-engine-boundary"', "no_engine_boundary")
 
-PROSE_FILES = ("README.md", "README-plugin.md", "CLAUDE.md", "CONTRIBUTING.md", "mcp/README.md")
+PROSE_FILES = (
+    "README.md",
+    "README-plugin.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "CONTRIBUTING.md",
+    "mcp/README.md",
+)
 PROSE_DIRS = ("commands", "skills", "docs")
 PROSE_SKIPPED = ("docs/specs/", "docs/adr/", "docs/backlog.md")
 SKIPPED_PARTS = {".git", ".venv", "__pycache__", "node_modules", ".pytest_cache", ".ruff_cache"}

@@ -45,7 +45,7 @@ BARE_CITES_THE_GUIDE = ("examples/data-root/README.md",)
 # Files that cite the guide and must keep doing so: a scan that finds nothing in them has
 # stopped reading the citations, not found them all correct.
 CITING_FILES = (
-    "CLAUDE.md",
+    "AGENTS.md",
     "README.md",
     "docs/backlog.md",
     "examples/data-root/README.md",
@@ -238,6 +238,12 @@ class CitationTests(unittest.TestCase):
         for path in CITING_FILES:
             with self.subTest(file=path):
                 self.assertTrue(citations(path, _read(ENGINE / path)), f"no citation in {path}")
+
+    def test_claude_md_imports_the_agents_guide(self) -> None:
+        # Claude Code reads CLAUDE.md in place of AGENTS.md when both exist, so without this
+        # line it would lose the guide, with its warning about the commands that spend money.
+        self.assertIn("@AGENTS.md", _read(ENGINE / "CLAUDE.md").splitlines())
+        self.assertIn("both spend money", _read(ENGINE / "AGENTS.md"))
 
     def test_a_citation_reads_as_the_rules_say(self) -> None:
         text = (
