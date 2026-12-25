@@ -23,8 +23,10 @@ Three guards:
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -108,6 +110,45 @@ def test_starting_the_server_prints_no_banner() -> None:
     )
     assert "FastMCP" not in proc.stderr, proc.stderr
     assert proc.stdout == ""
+
+
+def test_starting_the_server_says_when_it_started_and_when_it_was_ready() -> None:
+    """A client gives up on a slow start after 30 s and shows only a timeout. The two times on
+    stderr tell what is ours (importing fastmcp and building the server) from what came before
+    (uv) and after (the client). The first is printed before fastmcp is imported: here it is
+    printed even though the import fails."""
+    here = pathlib.Path(__file__).resolve().parent
+    server = str(here / "fathom_server.py")
+    times = re.compile(
+        r"fathom mcp: started at (\S+)\n(?:.*\n)*?"
+        r"fathom mcp: ready at (\S+) \((\d+\.\d) s after start\)"
+    )
+    proc = subprocess.run(
+        [sys.executable, server],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    found = times.search(proc.stderr)
+    assert found, proc.stderr
+    started, ready = (datetime.datetime.fromisoformat(found[i]) for i in (1, 2))
+    assert started.tzinfo is not None
+    assert abs((ready - started).total_seconds() - float(found[3])) < 1.1
+
+    no_fastmcp = "import runpy, sys; sys.modules['fastmcp'] = None; runpy.run_path(sys.argv[1])"
+    proc = subprocess.run(
+        [sys.executable, "-c", no_fastmcp, server],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    assert proc.returncode != 0
+    assert "fathom mcp: started at " in proc.stderr
+    assert "fathom mcp: ready at " not in proc.stderr
 
 
 # --- the commands each tool runs -------------------------------------------------

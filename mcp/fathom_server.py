@@ -33,20 +33,29 @@ later, the floor named in ``.claude-plugin/plugin.json``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import datetime
 import json
 import os
 import pathlib
 import subprocess
 import sys
+from collections.abc import AsyncIterator
 from typing import Annotated, Any
 
-from fastmcp import FastMCP
-from pydantic import Field
+# Before fastmcp is imported, which takes seconds on a cold start. A client that times out says
+# only that it did; this line and the ready line say how much of the wait was this process, and
+# by the clock how much came before it (uv) or after (FATH-B102).
+_STARTED = datetime.datetime.now(datetime.UTC)
+print(f"fathom mcp: started at {_STARTED.isoformat()}", file=sys.stderr, flush=True)
+
+from fastmcp import FastMCP  # noqa: E402
+from pydantic import Field  # noqa: E402
 
 # _resolve.py sits beside this file; import it without a package install.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import _resolve
-from _resolve import FathomHomeError, fathom_command, resolve_fathom_home
+import _resolve  # noqa: E402
+from _resolve import FathomHomeError, fathom_command, resolve_fathom_home  # noqa: E402
 
 
 def _plugin_version() -> str:
@@ -60,7 +69,20 @@ def _plugin_version() -> str:
     return str(json.loads(manifest.read_text(encoding="utf-8"))["version"])
 
 
-mcp = FastMCP("fathom", version=_plugin_version())
+@contextlib.asynccontextmanager
+async def _say_when_ready(_server: FastMCP) -> AsyncIterator[dict[str, Any]]:
+    """The server's lifespan: entered once, when the transport is about to read requests."""
+    ready = datetime.datetime.now(datetime.UTC)
+    took = (ready - _STARTED).total_seconds()
+    print(
+        f"fathom mcp: ready at {ready.isoformat()} ({took:.1f} s after start)",
+        file=sys.stderr,
+        flush=True,
+    )
+    yield {}
+
+
+mcp = FastMCP("fathom", version=_plugin_version(), lifespan=_say_when_ready)
 
 
 def _home() -> pathlib.Path:

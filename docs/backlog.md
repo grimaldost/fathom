@@ -287,12 +287,6 @@ process, not change, and now sits in the published changelog. Held by policy D8 
 Releasing step 1 of CONTRIBUTING reads, in place of such sentences; the row displaces the
 changelog text.
 
-**FATH-B102 — A slow start of the MCP server does not say where the time went.** *(S)*
-Clients give up after 30 seconds, and nothing tells uv's part from the import's or the client's.
-Change: two timestamps on stderr, at process start before `fastmcp` is imported and when the
-transport is ready. It touches `mcp/`, so it ships with a release that owes the paid acceptance run
-anyway (from the 2026-12-25 feedback triage).
-
 ## Retire or fold
 
 Each candidate names its replacement.
@@ -473,3 +467,4 @@ is the whole record.
 | FATH-B98 | One argument type for every dollar option of `fathom run`, `fathom smoke` and the acceptance harness: `nan`, an infinity and a negative amount are usage errors, where `--max-run-usd nan` used to run a matrix with no ceiling. | Unreleased |
 | FATH-B99 | `fathom smoke` starts no spawn when its credential check fails, for any reason. | Unreleased |
 | FATH-B100 | `SMOKE SPEND` is a floor ("at least") when a planned spawn left no record or never started, and counts the spawns that ran. | Unreleased |
+| FATH-B102 | The MCP server writes its start time, before importing `fastmcp`, and its ready time to stderr. | Unreleased |

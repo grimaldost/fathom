@@ -6,6 +6,12 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 
 ## [Unreleased]
 
+### Added
+
+- The MCP server writes two times to stderr: when its process started, before `fastmcp` is
+  imported, and when it was ready to read requests. When a client gives up on a slow start, they
+  tell the server's own share from uv's and the client's (FATH-B102).
+
 ### Fixed
 
 - Every dollar option refuses `nan`, an infinity and a negative amount, as a usage error and before
