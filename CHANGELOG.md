@@ -6,6 +6,14 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- Every dollar option refuses `nan`, an infinity and a negative amount, as a usage error and before
+  anything starts: `fathom run --max-run-usd`, `--max-spawn-usd` and `--max-budget-usd`,
+  `fathom smoke --max-run-usd`, and the acceptance harness's `--budget-usd` and `--max-run-usd`.
+  `fathom run --max-run-usd nan` (or `inf`) was accepted and then never halted, so the paid matrix
+  ran with no ceiling (FATH-B98).
+
 ## [0.15.1] - 2026-12-23
 
 A patch release: it fixes one defect in the text of the plugin's commands and skill, and adds no

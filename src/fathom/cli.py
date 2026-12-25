@@ -27,6 +27,7 @@ import fathom.arming as _arming
 import fathom.home as _home
 import fathom.ledger as _ledger
 import fathom.replication as _replication
+from fathom.dollars import dollars
 from fathom.grading.verifier import run_verifier
 from fathom.scenario import ResolvedScenario
 from fathom.taskbank import (
@@ -191,7 +192,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     run_p.add_argument(
         "--max-spawn-usd",
-        type=float,
+        type=dollars,
         default=None,
         dest="max_spawn_usd",
         metavar="USD",
@@ -207,7 +208,7 @@ def _build_parser() -> argparse.ArgumentParser:
         # hashed into config_hash, where an edit would fork a committed ledger's resume
         # key. Renaming the flag is cheap; renaming the string everywhere is not.
         "--max-budget-usd",
-        type=float,
+        type=dollars,
         default=None,
         dest="legacy_max_budget_usd",
         metavar="USD",
@@ -216,7 +217,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     run_p.add_argument(
         "--max-run-usd",
-        type=float,
+        type=dollars,
         default=None,
         dest="max_run_usd",
         metavar="USD",
@@ -435,7 +436,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     smoke_p.add_argument(
         "--max-run-usd",
-        type=float,
+        type=dollars,
         default=None,
         dest="max_run_usd",
         metavar="USD",
