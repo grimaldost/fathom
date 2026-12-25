@@ -170,6 +170,23 @@ caps summed with their retries. In the acceptance run of that day the worst-case
 stated without the usual cost, stopped a fresh agent: it asked before measuring. Change: weigh
 lower per-spawn caps in `fathom.smoke`, with room for a slow or retried spawn.
 
+**FATH-B98 — A dollar limit accepts values that are not limits.** *(S)*
+`fathom run --max-run-usd nan` is accepted, and its rail (`spent >= limit`) is never true for
+`nan`, so the matrix runs with no ceiling; `inf` does the same. `fathom smoke` and the acceptance
+harness end in a traceback on both. Change: one argument type, used by every dollar option, that
+refuses `nan`, an infinity and a negative value with the usage exit code before anything starts
+(from the 2026-12-25 feedback triage).
+
+**FATH-B99 — Smoke starts paid spawns on a credential it has just found dead.** *(S)*
+The free credential check runs first, but only one of its failures stops the gate; after the
+others the six real spawns still start. Change: stop before any spawn when the check fails, for
+whichever reason (from the 2026-12-25 feedback triage).
+
+**FATH-B100 — Smoke's spend line can read as a full total when it is not one.** *(S)*
+A spawn that left no record, or an attempt that was retried, is missing from the sum, and the line
+does not say so. Change: say "at least" in those cases, and count the spawns that ran (from the
+2026-12-25 feedback triage).
+
 ## Reporting
 
 **FATH-B09 — Truncated trials drop out of the per-criterion table.** *(S)*
@@ -286,6 +303,17 @@ process, not change, and now sits in the published changelog. Held by policy D8 
 (from the 2026-10-26 feedback triage). Change: one backlog row, "live checks owed before the next cut", that
 Releasing step 1 of CONTRIBUTING reads, in place of such sentences; the row displaces the
 changelog text.
+
+**FATH-B101 — The release's acceptance step tests the installed plugin, not the candidate.** *(S)*
+"Releasing" step 1 in `CONTRIBUTING.md` runs `tools/agent_acceptance.py` without `--plugin-dir`, so
+the subjects load the installed copy. Change: pass `--plugin-dir .` in both commands, and state the
+preflight's cost beside the run's (from the 2026-12-25 feedback triage).
+
+**FATH-B102 — A slow start of the MCP server does not say where the time went.** *(S)*
+Clients give up after 30 seconds, and nothing tells uv's part from the import's or the client's.
+Change: two timestamps on stderr, at process start before `fastmcp` is imported and when the
+transport is ready. It touches `mcp/`, so it ships with a release that owes the paid acceptance run
+anyway (from the 2026-12-25 feedback triage).
 
 ## Retire or fold
 
