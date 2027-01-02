@@ -382,6 +382,15 @@ def parse_result_json(stdout: str) -> _Parsed:
     return p
 
 
+# The counts of a CLI usage mapping that are tokens.
+_TOKEN_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
+
+
 def _tokens(usage: Mapping[str, Any]) -> tuple[int, int, int]:
     """``(input, output, cache)`` token counts from a CLI usage mapping.
 
@@ -682,25 +691,24 @@ class ClaudeCliRunner:
         if env_template:
             env = _apply_env_template(env, env_template, workspace=cwd)
         start = self._clock()
-        last: tuple[subprocess.CompletedProcess, _Parsed] | None = None
+        attempts: list[_Parsed] = []
         for attempt in range(1, self.max_attempts + 1):
             spawn_started_at = self._wall_clock()
             try:
                 proc = self._spawn(cmd, input=prompt, timeout=timeout, env=env, cwd=cwd)
             except subprocess.TimeoutExpired as exc:
-                return self._timeout_record(exc, timeout, start)
+                return self._timeout_record(exc, attempts, timeout, start)
             except FileNotFoundError:
-                return RunRecord(
-                    status=ExitStatus.INFRASTRUCTURE,
-                    result_text="claude CLI not found on PATH",
-                    cli_version=self.cli_version,
-                )
+                # Nothing ran this time; what earlier attempts spent stays.
+                missing = _Parsed(result_text="claude CLI not found on PATH", spend_stated=True)
+                return self._build_record([*attempts, missing], start, ExitStatus.INFRASTRUCTURE)
             self._tee_stream(proc.stdout or "", attempt, spawn_started_at)
             parsed = self._parse(proc.stdout or "")
             # No closing event, but the CLI exited with an error and said why: the request
             # was refused, not cut off. A kill leaves no message.
             if not parsed.saw_result and proc.returncode > 0 and (proc.stderr or "").strip():
                 parsed.spend_stated = True
+            attempts.append(parsed)
             success = proc.returncode == 0 and not parsed.is_error
             # Infrastructure (never scored, never retried). A usage-limit/quota signature is
             # never legitimate task content, so it is infrastructure wherever it appears; an
@@ -711,19 +719,17 @@ class ClaudeCliRunner:
             if _spawn_is_infrastructure(
                 proc.stderr or "", parsed.result_text or "", success=success
             ):
-                return self._build_record(parsed, start, ExitStatus.INFRASTRUCTURE, proc.stderr)
+                return self._build_record(attempts, start, ExitStatus.INFRASTRUCTURE, proc.stderr)
             if success:
-                return self._build_record(parsed, start, ExitStatus.OK, proc.stderr)
-            last = (proc, parsed)
+                return self._build_record(attempts, start, ExitStatus.OK, proc.stderr)
             if attempt < self.max_attempts and _TRANSIENT.search(proc.stderr or ""):
                 # Exponential backoff with jitter, as in the original.
                 self._sleep(min(10 * 2 ** (attempt - 1), 120) + random.uniform(0, 5))
                 continue
             break
-        if last is None:
+        if not attempts:
             return RunRecord(status=ExitStatus.ERROR, cli_version=self.cli_version)
-        proc, parsed = last
-        return self._build_record(parsed, start, ExitStatus.ERROR, proc.stderr)
+        return self._build_record(attempts, start, ExitStatus.ERROR, proc.stderr)
 
     def _parse(self, stdout: str) -> _Parsed:
         return parse_stream(stdout.splitlines()) if self.stream else parse_result_json(stdout)
@@ -757,26 +763,45 @@ class ClaudeCliRunner:
 
     def _build_record(
         self,
-        parsed: _Parsed,
+        attempts: Sequence[_Parsed],
         start: float,
         status: ExitStatus,
         fallback_stderr: str | None = "",
     ) -> RunRecord:
-        tin, tout, tcache = _tokens(parsed.usage)
+        """The record of a spawn: cost and tokens of every attempt; turns, model and text of
+        the last. One attempt that did not say what it spent makes the cost unknown, and what
+        the others said stays in the number.
+        """
+        parsed = attempts[-1]
+        tin = tout = tcache = 0
+        cost_usd_est, cost_source = 0.0, COST_SOURCE_REPORTED
+        for attempt in attempts:
+            read, written, cached = _tokens(attempt.usage)
+            cost, source = cost_and_source(attempt.cost_usd, read + cached, written)
+            tin, tout, tcache = tin + read, tout + written, tcache + cached
+            cost_usd_est += cost
+            # No tokens seen is not no tokens used when the stream never said what was spent.
+            if source == COST_SOURCE_NONE or not attempt.spend_stated:
+                cost_source = COST_SOURCE_NONE
+        usages = [attempt.usage for attempt in attempts if attempt.usage]
+        # One attempt's object is kept whole. Of several, only the token counts can be summed.
+        if len(usages) > 1:
+            usage = {key: sum(int(u.get(key) or 0) for u in usages) for key in _TOKEN_KEYS}
+        else:
+            usage = dict(usages[0]) if usages else {}
         duration_s = parsed.duration_ms / 1000.0 if parsed.duration_ms else (self._clock() - start)
         result_text = parsed.result_text or (fallback_stderr or "")[:500]
-        cost_usd_est, cost_source = cost_and_source(parsed.cost_usd, tin + tcache, tout)
-        # No tokens seen is not no tokens used when the stream never said what was spent.
-        if not parsed.spend_stated:
-            cost_source = COST_SOURCE_NONE
         if cost_source == COST_SOURCE_NONE:
             consumed = (
                 f"consumed {tin} in / {tout} out / {tcache} cached tokens"
                 if tin or tout or tcache
                 else "did not say what it spent"
             )
+            spawn = "a spawn"
+            if len(attempts) > 1:
+                spawn = f"all {len(attempts)} attempts of a spawn"
             warnings.warn(
-                f"no cost reported for a spawn that {consumed} "
+                f"no cost reported for {spawn} that {consumed} "
                 f"on {parsed.model_id or 'an unnamed model'}; recorded as "
                 "cost_source=none rather than estimated from a local price table",
                 stacklevel=2,
@@ -791,15 +816,17 @@ class ClaudeCliRunner:
             cost_usd_est=cost_usd_est,
             cost_source=cost_source,
             model_id=parsed.model_id,
-            models_seen=list(parsed.models_seen),
+            models_seen=list(dict.fromkeys(m for a in attempts for m in a.models_seen)),
             cli_version=parsed.cli_version or self.cli_version,
             result_text=result_text,
-            usage=dict(parsed.usage),
+            usage=usage,
+            attempts=len(attempts),
         )
 
     def _timeout_record(
         self,
         exc: subprocess.TimeoutExpired,
+        earlier: Sequence[_Parsed],
         timeout: float,
         start: float,
     ) -> RunRecord:
@@ -809,7 +836,7 @@ class ClaudeCliRunner:
         if isinstance(out, bytes):
             out = out.decode("utf-8", errors="replace")
         parsed = self._parse(out) if out.strip() else _Parsed()
-        rec = self._build_record(parsed, start, ExitStatus.TIMEOUT)
+        rec = self._build_record([*earlier, parsed], start, ExitStatus.TIMEOUT)
         # A partial stream has no result event, so prefer the known timeout value.
         rec.duration_s = parsed.duration_ms / 1000.0 if parsed.duration_ms else float(timeout)
         rec.result_text = (rec.result_text + f"\n[TIMEOUT after {timeout}s]").strip()

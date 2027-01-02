@@ -151,7 +151,7 @@ fathom verify-arming [--scenarios-dir DIR]
 
 # 4. Paid: the matrix. Resumable; re-invoking skips completed trials.
 fathom run <bank> [--repeats K] [--scenarios-dir DIR] [--limit N] [--tasks ID,ID] [--interleave] \
-    [--max-spawn-usd USD] [--max-run-usd USD] [--include-holdout]
+    [--max-spawn-usd USD] [--max-run-usd USD] [--allow-unknown-cost] [--include-holdout]
 
 # 5. Free: render report/scorecard-<bank>.md from the ledger. Regenerate any time.
 fathom report <bank>
@@ -205,7 +205,11 @@ After a run, keep the data root's derived records current:
   printed ceiling tracks it. A gated or reprompt trial spawns several times, each
   under the cap.
 - **`--max-run-usd`** stops one invocation between trials once it has spent that
-  much (exit 14). For a guard across several invocations of a resumable matrix,
+  much (exit 14). A spawn of unknown cost (`cost_source = "none"`) counts against it as
+  its per-spawn cap for each attempt it made. Where the adapter enforces no cap
+  (`opencode-cli`), the run halts at the first one, unless `--allow-unknown-cost` is
+  given: then only the known part counts. A printed total that lacks a cost reads
+  `at least`. For a guard across several invocations of a resumable matrix,
   stage the matrix and sum `cost_usd_est` from the ledger's run rows between stages.
 - **`--limit N`** caps new trials (after resume filtering), counted from the start of
   the plan's order. By default the plan is ordered arm by arm, so `--limit` cuts whole

@@ -764,6 +764,21 @@ class TestModelsSeen(AdapterTestBase):
     def test_a_single_model_stream_records_it_once(self):
         self.assertEqual(self._record("stream_complete.jsonl").models_seen, [OPUS])
 
+    def test_a_retried_spawn_lists_the_models_of_every_attempt(self):
+        def attempt(*models: str) -> str:
+            return "".join(json.dumps({"type": "assistant", "model": m}) + "\n" for m in models)
+
+        first = _cp(1, attempt(HAIKU, OPUS), "529 overloaded")
+        second = _cp(0, _fixture("stream_complete.jsonl"))
+        spawn = RecordingSpawn(lambda i: second if i else first)
+        with warnings.catch_warnings():
+            # The first attempt reports no cost; that warning has its own tests.
+            warnings.simplefilter("ignore")
+            rec = self.make_runner(spawn).execute("p", self.workspace, _scenario())
+        self.assertEqual((len(spawn.calls), rec.attempts), (2, 2))
+        self.assertEqual(rec.models_seen, [HAIKU, OPUS])
+        self.assertEqual(rec.model_id, OPUS)
+
     def test_a_timed_out_stream_keeps_the_models_seen_before_the_kill(self):
         def responder(i):
             raise subprocess.TimeoutExpired(

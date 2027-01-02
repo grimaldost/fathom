@@ -1,6 +1,6 @@
 ---
 description: Run the paid fathom scenario matrix against a bank (real spend; resumable)
-argument-hint: "<bank> [--dry-run] [--repeats K] [--scenarios-dir DIR] [--tasks-dir DIR] [--ledger-dir DIR] [--limit N] [--tasks ID,ID] [--interleave] [--max-spawn-usd USD] [--max-run-usd USD] [--include-holdout] [--skip-credential-check] [--skip-bank-validation] [--skip-arming-check] [--no-lock] [--lock-wait-s SECONDS]"
+argument-hint: "<bank> [--dry-run] [--repeats K] [--scenarios-dir DIR] [--tasks-dir DIR] [--ledger-dir DIR] [--limit N] [--tasks ID,ID] [--interleave] [--max-spawn-usd USD] [--max-run-usd USD] [--allow-unknown-cost] [--include-holdout] [--skip-credential-check] [--skip-bank-validation] [--skip-arming-check] [--no-lock] [--lock-wait-s SECONDS]"
 allowed-tools: Bash
 ---
 
@@ -60,7 +60,12 @@ Tell the user before and while running:
   **spawn** (default USD 5), not a run total; a trial makes one spawn, or several in
   a gated or reprompt arm, each under the cap. Raising it loosens the runaway guard and raises the printed
   ceiling to match. `--max-run-usd USD` stops this invocation between trials once
-  it has spent that much (exit 14).
+  it has spent that much (exit 14). A spawn that did not say what it spent counts
+  against it as its per-spawn cap for each attempt it made. Where an arm's adapter
+  enforces no cap (`opencode-cli`), the run halts at the first such spawn (exit 14
+  too). `--allow-unknown-cost` lets it go on, counting only what was said, so the
+  run can then spend more than the ceiling; ask the user before adding it. A total
+  that reads `at least` lacks a cost: report it that way, not as the total spent.
 - `--tasks-dir` and `--ledger-dir` relocate the bank source and the ledger (the
   defaults are `tasks/` and `ledger/` in the data root). They resolve against the
   current directory, like any command-line path. `--ledger-dir` writes the

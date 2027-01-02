@@ -170,17 +170,6 @@ caps summed with their retries. In the acceptance run of that day the worst-case
 stated without the usual cost, stopped a fresh agent: it asked before measuring. Change: weigh
 lower per-spawn caps in `fathom.smoke`, with room for a slow or retried spawn.
 
-**FATH-B103 — `fathom run` counts an unknown cost as zero.** *(S)*
-The `trial done` line, the run summary and the `--max-run-usd` cap add each spawn's
-`cost_usd_est` without reading `cost_source` (`src/fathom/cli.py`, lines 1256 and 1311; the cap
-is tested at line 1193), so the cap stops late. Change: say that the total is a floor, and decide
-how the cap weighs a spawn of unknown cost.
-
-**FATH-B106 — Smoke's plugin control passes when its spawn never ran.** *(S)*
-A control spawn that prints no init event yields an empty skill list (`src/fathom/smoke.py`,
-`parse_init_skills`, lines 512-535, read at line 1287), and "canary skill absent" passes on an
-empty list (line 554). Change: fail the check when there is no init event to read.
-
 ## Reporting
 
 **FATH-B09 — Truncated trials drop out of the per-criterion table.** *(S)*
@@ -345,6 +334,8 @@ directly, and `smoke` is the one of them that spends money. The server's own log
 and vetting the data root before it runs the engine. Replacement: the CLI plus the slash
 commands, with `fathom report` printing the scorecard path on its last line. Removing the server
 also removes the plugin's only third-party runtime dependency.
+*Evidence:* On one machine, 30 days of sessions made no call to it, while the CLI was used; and
+when the machine is short of memory it can miss the client's 30-second limit (FATH-B102).
 
 **FATH-B37 — Fold the generic `docs/method/` files to pointers at the method kit.** *(S)*
 `definition-of-ready.md`, `definition-of-done.md`, `pre-mortem-prompt.md`, `reflection-triage.md`
@@ -495,3 +486,5 @@ is the whole record.
 | FATH-B98 | One argument type for every dollar option of `fathom run`, `fathom smoke` and the acceptance harness: `nan`, an infinity and a negative amount are usage errors, where `--max-run-usd nan` used to run a matrix with no ceiling. | 0.15.2 |
 | FATH-B99 | `fathom smoke` starts no spawn when its credential check fails, for any reason. | 0.15.2 |
 | FATH-B100 | `SMOKE SPEND` is a floor ("at least") when a planned spawn left no record or never started, and counts the spawns that ran. | 0.15.2 |
+| FATH-B103 | `--max-run-usd` counts a spawn of unknown cost as its per-spawn cap for each attempt, and halts where no cap is enforced (`--allow-unknown-cost` goes on); a retried `claude-cli` spawn records every attempt; totals that lack a cost say "at least". | Unreleased |
+| FATH-B106 | Smoke's plugin control fails when its spawn printed no init event. | Unreleased |

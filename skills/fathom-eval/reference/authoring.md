@@ -616,12 +616,13 @@ so it belongs just before paid runs rather than in the authoring loop.
   that the run lock excludes a second run, and that no instruction file from above the workspace
   reaches a spawn. It
   ends with `SMOKE RESULT: ALL PASS (n/n checks)`; a skipped check keeps it red.
-- **Cost rails on `fathom run`.** `--max-spawn-usd USD` is the cap for each spawn (default
-  $5; the older spelling `--max-budget-usd` still works); raising it loosens the only runaway
-  guard, and the printed ceiling rises with it. `--max-run-usd USD` stops this invocation
-  between trials once it has spent that much (exit 14). `--limit N` caps the number of new
-  trials, counted from the start of the plan's order. By default the plan is ordered arm by
-  arm, with each comparator ahead of the arms that depend on it (`arming.md`, section 10),
+- **Cost rails on `fathom run`.** `--max-spawn-usd USD` is the cap for each spawn (default $5; the
+  older spelling `--max-budget-usd` still works); raising it loosens the only runaway guard, and the
+  printed ceiling rises with it. `--max-run-usd USD` stops this invocation between trials once it
+  has spent that much (exit 14); a spawn of unknown cost counts as its cap for each attempt, and
+  with no cap the run halts there unless `--allow-unknown-cost` is given. `--limit N` caps the
+  number of new trials, counted from the start of the plan's order. By default the plan is ordered
+  arm by arm, with each comparator ahead of the arms that depend on it (`arming.md`, section 10),
   so `--limit` cuts whole arms off the end. With `--interleave` the plan is ordered repeat by repeat
   (repeat, then arm in that same order, then task), so `--limit` keeps whole repeats and
   `--limit` of arms × tasks runs repeat 0 of every arm. The flag changes the order only: the
@@ -640,9 +641,9 @@ so it belongs just before paid runs rather than in the authoring loop.
 - **Progress and the closing summary.** A paid run prints one flushed line per trial,
   `trial done: i/N arm/task r<k> <status> [$spent]`, where `i` counts the planned trials
   started, `status` is `completed`, `errored` or `infrastructure`, and the amount is what
-  this invocation has spent so far. When the run ends, at any exit once the trial loop
-  has begun, it prints one `run summary:` line: the absolute ledger path,
-  the trials completed and errored by this invocation, the trials skipped as already done,
+  this invocation has spent so far (`at least $spent` once a cost is missing). When the run ends, at
+  any exit once the trial loop has begun, it prints one `run summary:` line: the absolute ledger
+  path, the trials completed and errored by this invocation, the trials skipped as already done,
   the trials not started, the amount spent this invocation, and the command that resumes
   it. The counts come from the rows this invocation appended, not from the whole ledger. A
   trial stopped by an infrastructure error has no row, so it counts as not started and a
@@ -664,7 +665,7 @@ so it belongs just before paid runs rather than in the authoring loop.
 - **Exit codes of `fathom run`:** 0 done (blocked cells included); 1 usage error (bank not
   loadable, no scenarios, an unloadable scenario file, unknown strategy, unknown `--tasks` id, a `comparator` that names
   no loaded arm, the arm itself or a cycle); 10 infrastructure (auth, usage limit, fixture drift,
-  lock timeout, an arm's files that could not be copied for a spawn); 11 unarmed arm; 12 bank invalid; 14 run budget reached; 15 credential
+  lock timeout, an arm's files that could not be copied for a spawn); 11 unarmed arm; 12 bank invalid; 14 run budget reached, or a cost unknown with no cap; 15 credential
   expiring; 16 stopped by `fathom stop`.
 - **Removing a bad trial.** The ledger is append-only (ADR-0002): never edit it.
   `fathom void <bank> --scenario ARM --repeat N [--task-id ID] --reason "…" [--evidence "…"]`

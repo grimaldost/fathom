@@ -164,7 +164,10 @@ completed trials.
 
 Cost rails on `fathom run`: `--max-spawn-usd` caps each spawn (default $5), `--max-run-usd`
 stops the invocation between trials once it has spent that much, `--limit N` caps new trials,
-and `--tasks ID[,ID…]` runs a subset. A bank whose arms sit in a subdirectory needs
+and `--tasks ID[,ID…]` runs a subset. A spawn that did not say what it spent counts against
+`--max-run-usd` as its per-spawn cap for each attempt it made. Where no cap is enforced
+(`opencode-cli`), the run halts at the first such spawn unless `--allow-unknown-cost` is given.
+A total that lacks a cost reads "at least". A bank whose arms sit in a subdirectory needs
 `--scenarios-dir`: the run reads `<dir>/*.toml` non-recursively, and without the flag it uses
 the arms in `scenarios/`. `fathom <command> --help` lists every flag.
 

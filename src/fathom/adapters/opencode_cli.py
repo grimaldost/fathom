@@ -1377,6 +1377,7 @@ def _build_record(
         cli_version=cli_version,
         result_text="\n".join(part for part in (said, detail) if part),
         usage=usage,
+        attempts=len(attempts),
     )
 
 

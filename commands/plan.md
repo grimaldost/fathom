@@ -58,4 +58,6 @@ Guardrails to surface:
 - The ceiling is a worst case, not a spend cap, and the `expected:` line is a past
   median, not a promise. The real per-spawn cap is
   `--max-spawn-usd`, and `--max-run-usd` caps what one invocation may spend; both
-  apply to the actual run.
+  apply to the actual run. With an arm whose adapter enforces no per-spawn cap, a
+  run under `--max-run-usd` halts at the first cost nobody reports, unless it is
+  given `--allow-unknown-cost`.

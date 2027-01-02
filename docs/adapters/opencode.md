@@ -80,7 +80,9 @@ workspace's `AGENTS.md`.
 - **No cap on a spawn.** `opencode run` takes no budget and no turn limit, and fathom enforces none
   in their place: `--max-spawn-usd` and a task's `max_turns` have no effect on these arms. The time
   limit (`[limits] trial_timeout_s`) is the only bound of a call. The plan's ceiling leaves these
-  arms out and says so. `--max-run-usd` still works between trials, on the costs that are known.
+  arms out and says so. `--max-run-usd` still works between trials, but with no cap there is no figure
+  to count for a spawn of unknown cost: the run halts before the next trial (exit 14), unless
+  `--allow-unknown-cost` is given, and then only the known part of such a cost counts.
 - **Only model servers on this machine.** The base URL must be on `127.0.0.1`, `localhost` or
   `::1`, so no call of an arm asks a provider that bills, unless the server there passes requests on.
 - **That rule covers the model request alone.** An arm that allows `webfetch`, `websearch` or

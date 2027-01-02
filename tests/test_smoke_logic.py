@@ -1154,13 +1154,9 @@ class TestSmokeSpendLine(unittest.TestCase):
         self.assertLess(output.index("[PASS] mount/available"), spend)
         self.assertLess(spend, output.index("SMOKE RESULT"))
 
-    def test_more_attempts_than_spawns_makes_the_figure_a_floor(self):
+    def test_a_retried_spawn_leaves_the_total_stated_plainly(self):
         output = self._output(_SpendingProbes(spent=0.37, attempts=7))
-        line = (
-            "SMOKE SPEND: at least $0.37 over 7 attempts of 6 spawns "
-            "(a retried attempt's spend is not reported)"
-        )
-        self.assertEqual(self._spend_lines(output), [line])
+        self.assertEqual(self._spend_lines(output), ["SMOKE SPEND: $0.37 over 6 spawns"])
 
     def test_a_probe_that_cannot_say_what_it_spent_prints_not_reported(self):
         self.assertEqual(
@@ -1259,17 +1255,28 @@ class TestRealProbesSpend(unittest.TestCase):
         self.assertEqual(probes.spawn_attempts(), 7)
         self.assertEqual(round(probes.spent_usd() * 100), 6)
 
-    def test_run_smoke_over_those_probes_says_at_least(self):
+    def test_run_smoke_over_those_probes_states_the_total(self):
         calls = []
-        probes = self._probes(self._spawn(calls, first_fails=True))
-        out = io.StringIO()
-        with mock.patch.object(probes, "credential_status", return_value=_live_credential()):
-            run_smoke(probes, out=out)
-        self.assertIn(
-            "SMOKE SPEND: at least $0.06 over 7 attempts of 6 spawns "
-            "(a retried attempt's spend is not reported)",
-            out.getvalue(),
-        )
+        spawn = self._spawn(calls, first_fails=True)
+        self.assertEqual(self._spend_line_of_a_run(spawn), "SMOKE SPEND: $0.06 over 6 spawns")
+
+    def test_a_retried_attempt_of_known_cost_is_in_the_total(self):
+        calls = []
+        ordinary = self._spawn(calls)
+        failed = {
+            "type": "result",
+            "is_error": True,
+            "total_cost_usd": 0.02,
+            "usage": {"input_tokens": 3, "output_tokens": 2},
+        }
+
+        def _spawn(argv, **kw):
+            if calls:
+                return ordinary(argv, **kw)
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 1, json.dumps(failed), "529 overloaded")
+
+        self.assertEqual(self._spend_line_of_a_run(_spawn), "SMOKE SPEND: $0.08 over 6 spawns")
 
     def _spend_line_of_a_run(self, spawn):
         probes = self._probes(spawn)
@@ -1293,8 +1300,8 @@ class TestRealProbesSpend(unittest.TestCase):
 
         self.assertEqual(
             self._spend_line_of_a_run(_spawn),
-            "SMOKE SPEND: at least $0.04 over 6 attempts of 5 spawns (6 planned; a retried "
-            "attempt's spend is not reported; 1 spawn left no record)",
+            "SMOKE SPEND: at least $0.04 over 6 attempts of 5 spawns (6 planned; 1 spawn left "
+            "no record)",
         )
 
     def test_a_spawn_that_never_started_is_not_counted_as_run(self):

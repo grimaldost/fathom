@@ -154,6 +154,23 @@ orders them exactly as they arrived, and reports join them to their trial by `co
 - `engine_version` (str): The installed fathom version. Invisible to readers.
 - `written_at` (str): ISO-8601 UTC write time. Invisible to readers.
 
+#### Run rows of a retried `claude-cli` spawn
+
+A `claude-cli` spawn that met a passing error is repeated, up to three attempts, and writes one
+run row. What that row means:
+
+- `cost_usd_est` and `usage` cover **every attempt**. When more than one attempt gave a `usage`
+  object, the row's `usage` holds the sum of the four token counts named above and no other key;
+  when only one did, its object is kept whole.
+- `cost_source` is `"none"` when any attempt did not say what it spent. `cost_usd_est` then keeps
+  the part that was said.
+- `turns`, `model_id`, `cli_version` and `exit_code` are those of the last attempt; `models_seen`
+  lists the models of every attempt. `duration` is not a sum.
+
+`fathom run --max-run-usd` counts a row of unknown cost as the per-spawn cap times the attempts
+the spawn made, or the part that was said when that is more. The row records what was seen,
+never what was counted.
+
 #### Run rows of opencode arms
 
 The fields are the ones above; no field is added for them. What the values mean:

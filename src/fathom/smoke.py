@@ -66,6 +66,7 @@ import io
 import json
 import os
 import platform
+import subprocess
 import sys
 import tempfile
 import time
@@ -85,7 +86,7 @@ from fathom.credentials import (
     WriteBack,
     read_credential_status,
 )
-from fathom.dollars import dollars
+from fathom.dollars import cents, dollars
 from fathom.scenario import LimitsOverride, ResolvedScenario, ToolsConfig
 
 if TYPE_CHECKING:
@@ -113,22 +114,17 @@ SMOKE_SPAWN_ATTEMPTS: tuple[int, ...] = (2, 1, 2, 2, 1, 1)
 (_AUTHED, _DENY, _INJECTION, _MEMORY, _MOUNT_TREATMENT, _MOUNT_CONTROL) = range(6)
 
 
-def _cents(usd: float) -> int:
-    """Whole cents, so a comparison or a sum of dollars never rests on float noise."""
-    return round(usd * 100)
-
-
 def smoke_caps_usd() -> float:
     """The per-spawn caps summed: what the six spawns cost if none is retried and each
     spends its whole cap."""
-    return sum(_cents(cap) for cap in SMOKE_SPAWN_CAPS_USD) / 100
+    return sum(cents(cap) for cap in SMOKE_SPAWN_CAPS_USD) / 100
 
 
 def smoke_worst_case_usd() -> float:
     """The most smoke can spend: each spawn's cap times the attempts it may make."""
     return (
         sum(
-            _cents(cap) * attempts
+            cents(cap) * attempts
             for cap, attempts in zip(SMOKE_SPAWN_CAPS_USD, SMOKE_SPAWN_ATTEMPTS, strict=True)
         )
         / 100
@@ -509,14 +505,8 @@ def assert_no_ancestor_memory(record: RunRecord) -> SmokeResult:
     )
 
 
-def parse_init_skills(lines: Iterable[str]) -> list[str]:
-    """Extract the ``skills`` list from the init event in a stream-json output.
-
-    Returns skill names the spawn reports as available.  Returns an empty list
-    if no init event is found or if its ``skills`` field is absent or not a list.
-    The init event is emitted before any model turn, so this is model-agnostic
-    (spec §5 — "the assertion reads the init event (model-agnostic)").
-    """
+def _init_event(lines: Iterable[str]) -> dict[str, Any] | None:
+    """The first init event of a stream-json output, or ``None`` when it has none."""
     for raw_line in lines:
         line = raw_line.strip()
         if not line:
@@ -528,14 +518,26 @@ def parse_init_skills(lines: Iterable[str]) -> list[str]:
         if not isinstance(obj, dict):
             continue
         if obj.get("type") == "system" and obj.get("subtype") == "init":
-            skills = obj.get("skills")
-            if isinstance(skills, list):
-                return [str(s) for s in skills if s]
-            return []
+            return obj
+    return None
+
+
+def parse_init_skills(lines: Iterable[str]) -> list[str]:
+    """Extract the ``skills`` list from the init event in a stream-json output.
+
+    Returns skill names the spawn reports as available.  Returns an empty list
+    if no init event is found or if its ``skills`` field is absent or not a list.
+    The init event is emitted before any model turn, so this is model-agnostic
+    (spec §5 — "the assertion reads the init event (model-agnostic)").
+    """
+    init = _init_event(lines)
+    skills = init.get("skills") if init is not None else None
+    if isinstance(skills, list):
+        return [str(s) for s in skills if s]
     return []
 
 
-def assert_canary_skill_mounted(skills: list[str]) -> SmokeResult:
+def assert_canary_skill_mounted(skills: list[str] | None) -> SmokeResult:
     """The canary plugin's skill appears in the init-event skills list (treatment).
 
     A missing canary means ``--plugin-dir`` did not register the plugin at the
@@ -543,6 +545,7 @@ def assert_canary_skill_mounted(skills: list[str]) -> SmokeResult:
     skills available to trigger), invalidating the arm's contribution to the
     contrast (ADR-0006, spec §5).
     """
+    skills = skills or []
     ok = CANARY_SKILL in skills
     return SmokeResult(
         "mount/available: canary skill listed in init event (treatment)",
@@ -551,15 +554,22 @@ def assert_canary_skill_mounted(skills: list[str]) -> SmokeResult:
     )
 
 
-def assert_canary_skill_absent(skills: list[str]) -> SmokeResult:
+def assert_canary_skill_absent(skills: list[str] | None) -> SmokeResult:
     """The canary plugin's skill is absent from the control spawn's init event.
 
     If the canary appears without a mount it means the plugin leaked from the
     user config or was already installed globally — the control is contaminated.
+    *skills* is ``None`` when the spawn printed no init event: there is no list to
+    read, so nothing is proven.
     """
+    name = "mount/available: canary skill absent without mount (control)"
+    if skills is None:
+        return SmokeResult(
+            name, False, "no init event from the control spawn, so there is no skill list to read"
+        )
     ok = CANARY_SKILL not in skills
     return SmokeResult(
-        "mount/available: canary skill absent without mount (control)",
+        name,
         ok,
         f"canary={CANARY_SKILL!r} found={CANARY_SKILL in skills} skills_count={len(skills)}",
     )
@@ -605,12 +615,14 @@ class SmokeProbes(Protocol):
         directory above it."""
         ...
 
-    def mount_treatment_skills(self) -> list[str]:
-        """Skills from a real spawn with the canary plugin mounted via --plugin-dir."""
+    def mount_treatment_skills(self) -> list[str] | None:
+        """Skills from a real spawn with the canary plugin mounted via --plugin-dir,
+        or ``None`` when it printed no init event."""
         ...
 
-    def mount_control_skills(self) -> list[str]:
-        """Skills from a real spawn without --plugin-dir (canary must be absent)."""
+    def mount_control_skills(self) -> list[str] | None:
+        """Skills from a real spawn without --plugin-dir (canary must be absent),
+        or ``None`` when it printed no init event."""
         ...
 
 
@@ -681,7 +693,7 @@ def _run_smoke(
     # First of all, before the credential pre-flight and without reading a file: an approval
     # in dollars is checked against what smoke can spend, and a refusal must be reported
     # even on a machine with no credential.
-    if max_run_usd is not None and _cents(max_run_usd) < _cents(smoke_worst_case_usd()):
+    if max_run_usd is not None and cents(max_run_usd) < cents(smoke_worst_case_usd()):
         print(
             f"REFUSING TO SMOKE: --max-run-usd ${max_run_usd:.2f} is below smoke's worst case "
             f"of ${smoke_worst_case_usd():.2f} (per-spawn caps ${smoke_caps_usd():.2f}, with "
@@ -775,10 +787,10 @@ def _run_smoke(
 def _spend_line(probes: SmokeProbes) -> str:
     """What the spawns cost, said as completely as the probes can say it.
 
-    The figure sums the records the spawns left. The runner keeps only the last attempt's
-    record of a retried spawn, and a spawn that raised leaves none, so in either case, or when
-    a planned spawn never started, the figure is a floor and the line says why. Probes that
-    cannot name a spend say so; ones that report no counts are taken to have run the plan.
+    The figure sums the records the spawns left, each of which covers every attempt of its
+    spawn. A spawn that raised leaves none, so then, or when a planned spawn never started,
+    the figure is a floor and the line says why. Probes that cannot name a spend say so; ones
+    that report no counts are taken to have run the plan.
     """
     planned = len(SMOKE_SPAWN_CAPS_USD)
 
@@ -796,8 +808,6 @@ def _spend_line(probes: SmokeProbes) -> str:
     why = []
     if ran < planned:
         why.append(f"{planned} planned")
-    if attempts > ran:
-        why.append("a retried attempt's spend is not reported")
     if unrecorded > 0:
         why.append(f"{unrecorded} spawn{'' if unrecorded == 1 else 's'} left no record")
     if why:
@@ -1026,9 +1036,9 @@ class RealProbes:
             CredentialStore(real_config_dir) if credential_store is None else credential_store
         )
         self._spawn = spawn
-        # What the spawns cost and how often the subprocess boundary was crossed. The
-        # runner keeps one record per spawn (the last attempt's), so the attempt count is
-        # kept here, where every call passes.
+        # What the spawns cost and how often the subprocess boundary was crossed. A spawn
+        # that raised leaves no record, so the crossings are counted here, where every call
+        # passes.
         self._records: list[RunRecord] = []
         self._attempts = 0
         self._spawns_run = 0
@@ -1250,8 +1260,8 @@ class RealProbes:
 
     def _init_skills_from_spawn(
         self, spawn_index: int, plugin_dirs: Sequence[str] = ()
-    ) -> list[str]:
-        """Run a minimal spawn and return its init-event skill list.
+    ) -> list[str] | None:
+        """Run a minimal spawn and return its init-event skill list, or ``None``.
 
         Captures raw stdout via a recording wrapper (the same pattern as
         :meth:`injection_spawn`) so :func:`parse_init_skills` can read the init
@@ -1265,7 +1275,15 @@ class RealProbes:
         captured_stdout: list[str] = []
 
         def _capturing_spawn(argv, *, input, timeout, env, cwd):  # type: ignore[no-untyped-def]
-            result = base_spawn(argv, input=input, timeout=timeout, env=env, cwd=cwd)
+            try:
+                result = base_spawn(argv, input=input, timeout=timeout, env=env, cwd=cwd)
+            except subprocess.TimeoutExpired as exc:
+                # What it printed before the stop is still what it listed.
+                out = exc.stdout or ""
+                if isinstance(out, bytes):
+                    out = out.decode("utf-8", errors="replace")
+                captured_stdout.append(out)
+                raise
             captured_stdout.append(result.stdout or "")
             return result
 
@@ -1284,15 +1302,15 @@ class RealProbes:
         ws = Path(tempfile.mkdtemp(prefix="fathom-smoke-mount-"))
         try:
             self._keep(runner.execute("Reply with the single word: ok.", ws, self._scenario()))
-            stdout = captured_stdout[0] if captured_stdout else ""
-            return parse_init_skills(stdout.splitlines())
+            lines = captured_stdout[0].splitlines() if captured_stdout else []
+            return None if _init_event(lines) is None else parse_init_skills(lines)
         finally:
             cleanup_dir(str(ws))
 
-    def mount_treatment_skills(self) -> list[str]:
+    def mount_treatment_skills(self) -> list[str] | None:
         return self._init_skills_from_spawn(_MOUNT_TREATMENT, plugin_dirs=[str(CANARY_PLUGIN_DIR)])
 
-    def mount_control_skills(self) -> list[str]:
+    def mount_control_skills(self) -> list[str] | None:
         return self._init_skills_from_spawn(_MOUNT_CONTROL, plugin_dirs=[])
 
 
