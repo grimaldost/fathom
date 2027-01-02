@@ -341,10 +341,9 @@ def parse_stream(lines: Iterable[str]) -> _Parsed:
             model = obj.get("model")
             if isinstance(model, str) and model and not p.model_id:
                 p.model_id = model
-        elif kind == "assistant":
-            if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
-                last_assistant_usage = msg["usage"]
-                assistant_turns += 1
+        elif kind == "assistant" and isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+            last_assistant_usage = msg["usage"]
+            assistant_turns += 1
     if not p.saw_result:
         # Partial stream: recover what economy we can from assistant messages.
         p.usage = last_assistant_usage
