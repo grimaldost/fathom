@@ -171,6 +171,13 @@ run row. What that row means:
 the spawn made, or the part that was said when that is more. The row records what was seen,
 never what was counted.
 
+**Rows written by 0.15.2 and earlier** hold the cost and the tokens of the last attempt only, so a
+retried spawn may have cost more than its row says. No field tells such a row from the others, and
+they cannot be counted from the ledger. Where the spawn streams were kept
+(`FATHOM_STREAM_DIR`, or the default for an arm with tools), a file name with `--a2--` or `--a3--`
+shows that the spawn was retried. A retry after a request refused before any answer lost nothing:
+that request cost nothing.
+
 #### Run rows of opencode arms
 
 The fields are the ones above; no field is added for them. What the values mean:
