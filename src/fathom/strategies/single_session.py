@@ -15,7 +15,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from fathom.adapters.base import ExitStatus
-from fathom.strategies.base import PIN_STRONG, TrialResult, TrialStatus
+from fathom.strategies.base import (
+    PIN_STRONG,
+    TrialResult,
+    TrialStatus,
+    infrastructure_result,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -61,6 +66,8 @@ class SingleSessionExecutor:
             task.instruction, workspace, scenario, max_turns=task.limits.get("max_turns")
         )
         status = _STATUS_MAP.get(record.status, TrialStatus.ERRORED)
+        if status is TrialStatus.INFRASTRUCTURE:
+            return infrastructure_result([record])
         detail = "" if status is TrialStatus.COMPLETED else (record.result_text or "")[:200]
         return TrialResult(
             status=status,

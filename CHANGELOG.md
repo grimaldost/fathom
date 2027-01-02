@@ -6,6 +6,22 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- `SMOKE SPEND` says "not reported" when a spawn ended without saying what it spent, where it
+  printed the total with that spawn counted as USD 0.00: stopped before the first answer, killed
+  without a message, ended without a closing event, or closed with neither a cost nor a usage.
+  The same now holds for a spawn whose only tokens are cached and that reports no cost. In
+  `fathom run`, the run row of such a spawn carries `cost_source = "none"`. With no closing event
+  and no token, a CLI that exits with an error and explains it on stderr is still a known zero.
+- A matrix that an infrastructure error stops says why for the `gated-session`, `gated-review`
+  and `reprompt-session` arms, which printed only "infrastructure". A long reason keeps both of
+  its ends, so what an `opencode-cli` arm's agent wrote no longer pushes it out.
+- The scorecard's Arm Health table no longer calls a trial of an `opencode-cli` arm cut off at
+  `max_turns`, a limit that adapter does not apply.
+- `/fathom:run` no longer says that `--force-fail` is the only flag of `/fathom:smoke` with an
+  effect: `--max-run-usd` has one too.
+
 ## [0.15.2] - 2026-12-25
 
 A patch release: it fixes three defects in how `fathom` guards a spend and reports it, and adds no

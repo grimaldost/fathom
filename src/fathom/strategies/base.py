@@ -80,6 +80,29 @@ class TrialResult:
         return self.status is not TrialStatus.INFRASTRUCTURE
 
 
+# How much of each end of a long stop reason is printed.
+_REASON_END_CHARS = 500
+
+
+def infrastructure_result(runs: list[RunRecord]) -> TrialResult:
+    """The trial an infrastructure error stopped, saying why in ``detail``.
+
+    The reason is the text of the last spawn in *runs*, the one that met the error.
+    """
+    reason = runs[-1].result_text or ""
+    if len(reason) > 2 * _REASON_END_CHARS:
+        # Both ends: the reason opens the text on one adapter and closes it on the other,
+        # which puts what the agent had written first.
+        reason = f"{reason[:_REASON_END_CHARS]} [...] {reason[-_REASON_END_CHARS:]}"
+    return TrialResult(
+        status=TrialStatus.INFRASTRUCTURE,
+        runs=runs,
+        pin_level=PIN_STRONG,
+        wall_clock_s=sum(r.duration_s for r in runs),
+        detail=reason,
+    )
+
+
 @runtime_checkable
 class StrategyExecutor(Protocol):
     """How a scenario turns one task into model spawns (spec §6).

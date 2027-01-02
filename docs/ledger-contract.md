@@ -126,7 +126,9 @@ orders them exactly as they arrived, and reports join them to their trial by `co
   config_hash is the true key.
 - `cost_usd_est` (float): USD as the provider reported it (additive field; a row without the
   key has an unknown cost). The sum of run-row costs is the per-experiment spend. A row with `cost_source == "none"`
-  (a gap in the provider's reporting) or with no `cost_usd_est` key (a legacy row) has an
+  (a gap in the provider's reporting; on a `claude-cli` row also a spawn whose output never
+  said what it spent, unless it had no closing event and no tokens and the CLI exited with an
+  error that it explained) or with no `cost_usd_est` key (a legacy row) has an
   unknown cost, not a cost of 0: reports sum the known costs only, state on how many of
   the runs a cost was recorded, and mark such a sum as a floor.
 - `cost_source` (str): `"reported"` (the provider gave a USD value), `"configured"` (opencode

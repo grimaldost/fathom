@@ -280,6 +280,8 @@ class _Parsed:
     cli_version: str = ""
     duration_ms: float = 0.0
     saw_result: bool = False
+    # Whether the stream said what the spawn spent: a cost or a usage on a closing event.
+    spend_stated: bool = False
 
     def see_model(self, value: Any) -> None:
         """Add a ``model`` value to ``models_seen`` once; an empty or non-string one is skipped."""
@@ -326,6 +328,7 @@ def parse_stream(lines: Iterable[str]) -> _Parsed:
                     break
         elif kind == "result":
             p.saw_result = True
+            p.spend_stated = p.spend_stated or _states_spend(obj)
             p.result_text = obj.get("result") or p.result_text
             p.cost_usd = obj.get("total_cost_usd") or p.cost_usd
             p.num_turns = obj.get("num_turns") or p.num_turns
@@ -349,6 +352,11 @@ def parse_stream(lines: Iterable[str]) -> _Parsed:
     return p
 
 
+def _states_spend(result: Mapping[str, Any]) -> bool:
+    """Whether a closing ``result`` object carries a cost or a usage, a zero included."""
+    return result.get("total_cost_usd") is not None or isinstance(result.get("usage"), dict)
+
+
 def parse_result_json(stdout: str) -> _Parsed:
     """Parse ``--output-format json`` (a single result object), defensively."""
     try:
@@ -357,7 +365,7 @@ def parse_result_json(stdout: str) -> _Parsed:
         return _Parsed(result_text=stdout)
     if not isinstance(data, dict):
         return _Parsed(result_text=stdout)
-    p = _Parsed(saw_result=True)
+    p = _Parsed(saw_result=True, spend_stated=_states_spend(data))
     p.result_text = data.get("result") or ""
     p.cost_usd = data.get("total_cost_usd") or 0.0
     p.num_turns = data.get("num_turns") or 0
@@ -399,6 +407,8 @@ COST_SOURCE_NONE = "none"
 
 def cost_and_source(cost_usd: float, tokens_in: int, tokens_out: int) -> tuple[float, str]:
     """``(cost, source)`` for one spawn, never inventing a number.
+
+    ``tokens_in`` counts the cached input too, which is billed.
 
     A spawn that consumed no tokens genuinely cost nothing, so zero there is
     ``reported``. A spawn that consumed tokens and reports zero is a GAP: the source
@@ -687,6 +697,10 @@ class ClaudeCliRunner:
                 )
             self._tee_stream(proc.stdout or "", attempt, spawn_started_at)
             parsed = self._parse(proc.stdout or "")
+            # No closing event, but the CLI exited with an error and said why: the request
+            # was refused, not cut off. A kill leaves no message.
+            if not parsed.saw_result and proc.returncode > 0 and (proc.stderr or "").strip():
+                parsed.spend_stated = True
             success = proc.returncode == 0 and not parsed.is_error
             # Infrastructure (never scored, never retried). A usage-limit/quota signature is
             # never legitimate task content, so it is infrastructure wherever it appears; an
@@ -751,10 +765,18 @@ class ClaudeCliRunner:
         tin, tout, tcache = _tokens(parsed.usage)
         duration_s = parsed.duration_ms / 1000.0 if parsed.duration_ms else (self._clock() - start)
         result_text = parsed.result_text or (fallback_stderr or "")[:500]
-        cost_usd_est, cost_source = cost_and_source(parsed.cost_usd, tin, tout)
+        cost_usd_est, cost_source = cost_and_source(parsed.cost_usd, tin + tcache, tout)
+        # No tokens seen is not no tokens used when the stream never said what was spent.
+        if not parsed.spend_stated:
+            cost_source = COST_SOURCE_NONE
         if cost_source == COST_SOURCE_NONE:
+            consumed = (
+                f"consumed {tin} in / {tout} out / {tcache} cached tokens"
+                if tin or tout or tcache
+                else "did not say what it spent"
+            )
             warnings.warn(
-                f"no cost reported for a spawn that consumed {tin} in / {tout} out tokens "
+                f"no cost reported for a spawn that {consumed} "
                 f"on {parsed.model_id or 'an unnamed model'}; recorded as "
                 "cost_source=none rather than estimated from a local price table",
                 stacklevel=2,

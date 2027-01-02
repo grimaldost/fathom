@@ -45,7 +45,8 @@ When reading it:
   line means a pair names an arm the ledger does not hold.
 - **Economy** gives min/median/max per trial; where the ranges overlap, the arms
   are not separated at this number of trials. **Arm Health**, when present, marks
-  arms whose trials reached `max_turns`: their pass rates are lower bounds.
+  arms whose trials reached `max_turns`: their pass rates are lower bounds. The mark
+  exists only where the adapter applies that limit (`claude-cli`; `opencode-cli` has none).
 - **Arm Health: MCP calls** appears when an arm mounts a plugin: per arm, the trials
   with a kept stream and the `mcp__*` calls per trial that returned without an error.
   The flag `all calls denied or absent` means the plugin's tools went unused, so that
