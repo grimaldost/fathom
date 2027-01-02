@@ -27,6 +27,7 @@ from fathom.strategies.base import (
     StrategyExecutor,
     TrialResult,
     TrialStatus,
+    infrastructure_result,
 )
 from fathom.strategies.single_session import SingleSessionExecutor
 from fathom.taskbank import Task
@@ -172,6 +173,17 @@ class TestTrialResult(unittest.TestCase):
         r = TrialResult(status=TrialStatus.ERRORED, runs=[], pin_level=PIN_STRONG)
         self.assertFalse(r.is_infrastructure)
         self.assertTrue(r.scored)
+
+
+class TestInfrastructureResult(unittest.TestCase):
+    def test_a_long_reason_keeps_both_ends(self):
+        """One adapter opens its text with the reason; the other puts the agent's first."""
+        text = "HEAD " + "x" * 5000 + " TAIL"
+        record = RunRecord(status=ExitStatus.INFRASTRUCTURE, result_text=text)
+        detail = infrastructure_result([record]).detail
+        self.assertTrue(detail.startswith("HEAD "))
+        self.assertTrue(detail.endswith(" TAIL"))
+        self.assertLess(len(detail), 1100)
 
 
 if __name__ == "__main__":

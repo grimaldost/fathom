@@ -1035,8 +1035,8 @@ class RealProbes:
 
     def spent_usd(self) -> float | None:
         """The summed ``cost_usd_est`` of every record the spawns produced, the two mount
-        spawns included, or ``None`` when any record has no reported cost (tokens spent,
-        ``cost_source`` ``none``): a sum with a hole in it is not a total."""
+        spawns included, or ``None`` when any record has no reported cost
+        (``cost_source`` ``none``): a sum with a hole in it is not a total."""
         if any(r.cost_source == "none" for r in self._records):
             return None
         # Summed unrounded: a smoke spawn on the small model costs under a cent, and rounding

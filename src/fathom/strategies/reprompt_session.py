@@ -16,7 +16,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from fathom.adapters.base import ExitStatus
-from fathom.strategies.base import PIN_STRONG, TrialResult, TrialStatus
+from fathom.strategies.base import (
+    PIN_STRONG,
+    TrialResult,
+    TrialStatus,
+    infrastructure_result,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -52,13 +57,13 @@ class RepromptSessionExecutor:
         impl = runner.execute(task.instruction, workspace, scenario, max_turns=max_turns)
         runs.append(impl)
         if impl.status is ExitStatus.INFRASTRUCTURE:
-            return self._infra(runs)
+            return infrastructure_result(runs)
 
         # Unconditional second attempt -- no gate command, no test output injected.
         second = runner.execute(_REPROMPT, workspace, scenario, max_turns=max_turns)
         runs.append(second)
         if second.status is ExitStatus.INFRASTRUCTURE:
-            return self._infra(runs)
+            return infrastructure_result(runs)
 
         status = (
             TrialStatus.ERRORED
@@ -71,14 +76,4 @@ class RepromptSessionExecutor:
             pin_level=PIN_STRONG,
             wall_clock_s=sum(r.duration_s for r in runs),
             detail="reprompt (iteration-matched, no gate)",
-        )
-
-    @staticmethod
-    def _infra(runs: list[RunRecord]) -> TrialResult:
-        return TrialResult(
-            status=TrialStatus.INFRASTRUCTURE,
-            runs=runs,
-            pin_level=PIN_STRONG,
-            wall_clock_s=sum(r.duration_s for r in runs),
-            detail="infrastructure",
         )

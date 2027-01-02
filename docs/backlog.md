@@ -170,6 +170,17 @@ caps summed with their retries. In the acceptance run of that day the worst-case
 stated without the usual cost, stopped a fresh agent: it asked before measuring. Change: weigh
 lower per-spawn caps in `fathom.smoke`, with room for a slow or retried spawn.
 
+**FATH-B103 — `fathom run` counts an unknown cost as zero.** *(S)*
+The `trial done` line, the run summary and the `--max-run-usd` cap add each spawn's
+`cost_usd_est` without reading `cost_source` (`src/fathom/cli.py`, lines 1256 and 1311; the cap
+is tested at line 1193), so the cap stops late. Change: say that the total is a floor, and decide
+how the cap weighs a spawn of unknown cost.
+
+**FATH-B106 — Smoke's plugin control passes when its spawn never ran.** *(S)*
+A control spawn that prints no init event yields an empty skill list (`src/fathom/smoke.py`,
+`parse_init_skills`, lines 512-535, read at line 1287), and "canary skill absent" passes on an
+empty list (line 554). Change: fail the check when there is no init event to read.
+
 ## Reporting
 
 **FATH-B09 — Truncated trials drop out of the per-criterion table.** *(S)*
@@ -189,6 +200,17 @@ division to the reader. Add a cost-per-passing-trial column to the Economy table
 accepts `--tasks-dir`, `--scenarios-dir` and `--ledger-dir`. A bank run from an alternate tasks
 directory renders a scorecard with its calibration section silently missing. Thread the same
 flags through `report`, or warn on the asymmetry.
+
+**FATH-B104 — Arm Health compares a trial's turns with a limit of one spawn.** *(S)*
+`report.py` sums the turns of all the runs of a trial (`src/fathom/report.py`, line 1193) and
+compares the sum with `max_turns` (line 1211), which each spawn gets for itself, so a gated or
+reprompt trial can be flagged with no spawn cut off. Change: compare each run with the limit.
+
+**FATH-B105 — Arm Health misses the trials the turn limit did cut off.** *(S)*
+Arm Health counts `completed` trials only (`src/fathom/report.py`, line 1180), and an
+implementation spawn that reaches the limit makes its trial `errored`, so the warning loses real
+cuts. FATH-B09 names the same cause for the per-criterion table, not for this one. Change: count
+a trial the limit ended in Arm Health, whatever its status.
 
 ## Ledger and schema
 

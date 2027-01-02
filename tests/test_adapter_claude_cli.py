@@ -833,6 +833,29 @@ class TestCostAndSource(unittest.TestCase):
         self.assertEqual(source, COST_SOURCE_NONE)
 
 
+class TestASpawnThatEndedWithoutItsClosingEvent(AdapterTestBase):
+    """With no ``result`` event and no tokens, the cost is a known zero only when the CLI
+    exited with an error and said why: the request was refused, not cut off."""
+
+    def _source(self, returncode: int, stderr: str) -> str:
+        spawn = RecordingSpawn(lambda _i: _cp(returncode, stderr=stderr))
+        runner = self.make_runner(spawn, max_attempts=1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            rec = runner.execute("p", self.workspace, _scenario())
+        self.assertEqual(rec.cost_usd_est, 0.0)
+        return rec.cost_source
+
+    def test_a_failure_the_cli_explains_cost_nothing(self):
+        self.assertEqual(self._source(1, "API Error: 529 overloaded"), COST_SOURCE_REPORTED)
+
+    def test_an_exit_without_a_message_is_a_gap(self):
+        self.assertEqual(self._source(1, ""), COST_SOURCE_NONE)
+
+    def test_a_clean_exit_that_only_warned_is_a_gap(self):
+        self.assertEqual(self._source(0, "a warning"), COST_SOURCE_NONE)
+
+
 class TestCostSourceEndToEnd(AdapterTestBase):
     """End-to-end: a run reporting total_cost_usd == 0 on non-zero tokens records a
     labelled gap, never a price-table figure standing in for a measurement."""

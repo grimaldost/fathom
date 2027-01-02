@@ -312,7 +312,7 @@ timeout_s = 60                             # optional; bounds the verifier subpr
 |---|---|---|
 | `id` | everything | Keep it equal to the task's directory name. |
 | `instruction` | every strategy | The only thing every arm receives. State the requirement completely; do not rely on the verifier's criterion names being visible. |
-| `[limits] max_turns` | single-session, gated-*, reprompt | Passed to each spawn as `--max-turns`. A spawn that reaches it is truncated, and the scorecard's Arm Health table flags the arm. Set it from what a pilot actually used. |
+| `[limits] max_turns` | single-session, gated-*, reprompt | Passed to each `claude-cli` spawn as `--max-turns`. A spawn that reaches it is truncated, and the scorecard's Arm Health table flags the arm; `opencode-cli` applies no turn limit, so its trials are never flagged. Set it from what a pilot actually used. |
 | `[limits] trial_timeout_s` | nothing | Accepted and ignored. The spawn timeout is the arm's `[limits] trial_timeout_s` (`arming.md`, section 10). |
 | `[verify] entry` | run, validate, naive check | Run as `python <entry> <result view>` (section 7). |
 | `[verify] timeout_s` | run, validate, naive check | Raise it for a verifier that shells out to a heavy harness (a full test-suite collection, say); a timeout scores the trial as errored. |
@@ -761,8 +761,8 @@ beside each verdict is printed regardless. Each section contains:
 - **Economy** — per arm: total tokens, turns, wall-clock, spawns per trial and estimated USD,
   with min/median/max per trial. Where the ranges overlap, the arms are not separated at this
   number of trials.
-- **Arm Health** — appears when trials reached `max_turns`. Such an arm's pass rate is a lower
-  bound; raise the budget before comparing it.
+- **Arm Health** — appears when trials reached `max_turns`, only on an adapter that applies it
+  (`claude-cli`). Such an arm's pass rate is a lower bound; raise the budget before comparing it.
 - **Arm Health: MCP calls** — appears only when an arm mounts a plugin (`[plugins] mount`,
   recorded in its trial rows' `config_preimage`). One row per such arm: how many of its
   completed trials have a kept stream (`arming.md`, section 10, "Streams"), and per such

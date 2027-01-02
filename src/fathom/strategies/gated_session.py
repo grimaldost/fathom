@@ -44,7 +44,12 @@ from typing import TYPE_CHECKING, Any
 from fathom.adapters.base import ExitStatus
 from fathom.adapters.isolation import env_for_agent_code, hidden_dirs
 from fathom.adapters.process import run_shell_bounded as _run_shell
-from fathom.strategies.base import PIN_STRONG, TrialResult, TrialStatus
+from fathom.strategies.base import (
+    PIN_STRONG,
+    TrialResult,
+    TrialStatus,
+    infrastructure_result,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -436,7 +441,7 @@ class GatedSessionExecutor:
         impl = runner.execute(task.instruction, workspace, scenario, max_turns=max_turns)
         runs.append(impl)
         if impl.status is ExitStatus.INFRASTRUCTURE:
-            return self._infra(runs)
+            return infrastructure_result(runs)
 
         notes: list[str] = []
         gate_ok = True
@@ -472,7 +477,7 @@ class GatedSessionExecutor:
                 )
                 runs.append(fix)
                 if fix.status is ExitStatus.INFRASTRUCTURE:
-                    return self._infra(runs)
+                    return infrastructure_result(runs)
             notes.append(
                 f"gate first={'green' if first_ok else 'red'} "
                 f"final={'green' if gate_ok else 'red'} fixes={len(runs) - 1}"
@@ -486,7 +491,7 @@ class GatedSessionExecutor:
             rev = runner.execute(_REVIEW_PROMPT, workspace, scenario, max_turns=max_turns)
             runs.append(rev)
             if rev.status is ExitStatus.INFRASTRUCTURE:
-                return self._infra(runs)
+                return infrastructure_result(runs)
             if "REQUEST_CHANGES" in (rev.result_text or "").upper():
                 fix = runner.execute(
                     "Apply the changes from the review, then ensure the gate still passes.",
@@ -496,7 +501,7 @@ class GatedSessionExecutor:
                 )
                 runs.append(fix)
                 if fix.status is ExitStatus.INFRASTRUCTURE:
-                    return self._infra(runs)
+                    return infrastructure_result(runs)
                 notes.append("review=REQUEST_CHANGES")
             else:
                 notes.append("review=APPROVE")
@@ -593,13 +598,3 @@ class GatedSessionExecutor:
         if proc.stdout is None or proc.stderr is None:
             return proc.returncode == 0, GATE_STREAM_LOST
         return proc.returncode == 0, proc.stdout + proc.stderr
-
-    @staticmethod
-    def _infra(runs: list[RunRecord]) -> TrialResult:
-        return TrialResult(
-            status=TrialStatus.INFRASTRUCTURE,
-            runs=runs,
-            pin_level=PIN_STRONG,
-            wall_clock_s=sum(r.duration_s for r in runs),
-            detail="infrastructure",
-        )

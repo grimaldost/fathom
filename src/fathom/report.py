@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from fathom import replication as _replication
+from fathom.adapters.registry import ADAPTERS
 from fathom.calibration import fisher_one_sided, hard_fraction
 from fathom.ledger import run_cost
 
@@ -465,6 +466,18 @@ def _mounts_a_plugin(trial: dict) -> bool | None:
     except ValueError:
         return None
     return isinstance(preimage, dict) and "plugins" in preimage
+
+
+def _had_turn_cap(trial: dict) -> bool:
+    """Whether the turn cap could have cut this trial off: False only when its
+    ``config_preimage`` names an adapter that applies none. A row that names no adapter is
+    from before there was a second one, and of an unknown adapter nobody can say.
+    """
+    try:
+        name = json.loads(trial.get("config_preimage") or "")["adapter"]
+        return ADAPTERS[name].applies_turn_cap
+    except (ValueError, KeyError, TypeError):
+        return True
 
 
 def _kept_streams(streams_dir: pathlib.Path) -> dict[str, list[pathlib.Path]]:
@@ -1195,7 +1208,7 @@ def render(
                         tok_list.append(trial_tokens)
                         turn_list.append(trial_turns)
                         cap = turn_caps.get(tid)
-                        if cap and trial_turns >= cap:
+                        if cap and trial_turns >= cap and _had_turn_cap(t):
                             capped += 1
             if not sc_counts:
                 continue

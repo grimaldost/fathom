@@ -69,6 +69,9 @@ class AdapterSpec:
     # (scenario) -> why the adapter cannot run it as declared, or None. For what the arm file
     # alone shows and a table's presence does not, such as a tool name the adapter does not have.
     arm_refusal: Callable[[ResolvedScenario], str | None] | None = None
+    # Whether a spawn is stopped at the task's turn limit. The scorecard calls a trial cut
+    # off only where it is; unless an adapter says otherwise, it keeps that warning.
+    applies_turn_cap: bool = True
 
 
 ADAPTERS: dict[str, AdapterSpec] = {
@@ -84,6 +87,7 @@ ADAPTERS: dict[str, AdapterSpec] = {
         make_arming_probe=RealArmingProbe,
         make_smoke_probes=RealProbes,
         provider_rule=None,
+        applies_turn_cap=True,
     ),
     "opencode-cli": AdapterSpec(
         name="opencode-cli",
@@ -97,6 +101,7 @@ ADAPTERS: dict[str, AdapterSpec] = {
         make_arming_probe=OpencodeArmingProbe,
         provider_rule="loopback-only",
         arm_refusal=arm_refusal,
+        applies_turn_cap=False,
     ),
 }
 

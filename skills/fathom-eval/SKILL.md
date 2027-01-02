@@ -322,7 +322,8 @@ After `fathom report <bank>`, read `report/scorecard-<bank>.md` in the data root
   with min/median/max. Overlapping ranges mean the arms are not separated at this
   number of trials.
 - **Arm Health** — present when trials reached `max_turns`; those pass rates are
-  lower bounds.
+  lower bounds. The warning exists only where the adapter applies that limit
+  (`claude-cli`; `opencode-cli` has none).
 - **Efficiency** — per-trial means, quality per 100k tokens, and a Pareto mark
   (`★`, or `★?` when the token ranges overlap). This is where "is the treatment worth
   its cost?" is read.

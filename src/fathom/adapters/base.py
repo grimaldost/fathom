@@ -66,8 +66,9 @@ class RunRecord:
     cost_usd_est: float = 0.0
     # Where ``cost_usd_est`` came from: "reported" (the provider's own number, or a
     # true zero on a spawn that consumed nothing) or "none" (tokens were consumed and
-    # no cost came back). Never an estimate: the local price table that used to fill
-    # that gap is gone, and a labelled gap beats a plausible number.
+    # no cost came back, or nothing said what was consumed). Never an estimate: the local
+    # price table that used to fill that gap is gone, and a labelled gap beats a plausible
+    # number.
     cost_source: str = "reported"
     model_id: str = ""
     # Each distinct model the spawn's output named, in the order first seen. A spawn can
