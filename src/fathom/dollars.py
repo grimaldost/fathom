@@ -11,6 +11,11 @@ import argparse
 import math
 
 
+def cents(usd: float) -> int:
+    """Whole cents, so a comparison or a sum of dollars never rests on float noise."""
+    return round(usd * 100)
+
+
 def dollars(text: str) -> float:
     """``text`` as a finite amount of zero or more; anything else is a usage error."""
     try:

@@ -27,7 +27,7 @@ import fathom.arming as _arming
 import fathom.home as _home
 import fathom.ledger as _ledger
 import fathom.replication as _replication
-from fathom.dollars import dollars
+from fathom.dollars import cents, dollars
 from fathom.grading.verifier import run_verifier
 from fathom.scenario import ResolvedScenario
 from fathom.taskbank import (
@@ -221,12 +221,25 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         dest="max_run_usd",
         metavar="USD",
-        help="Halt this INVOCATION once its own spend reaches USD. Checked between trials "
-        "from the costs this process has observed — never summed from the ledger, which "
-        "holds every prior invocation of a resumable matrix and would trip at $0 of new "
-        "spend on a resume. Because a trial's cost is only known once it is paid, the "
-        "realised total can exceed the rail by the last trial's own ceiling. Resuming is "
-        "safe: the ledger is the checkpoint, so a halt costs nothing already bought.",
+        help="Halt this INVOCATION once its own spend reaches USD, compared in cents. "
+        "Checked between trials from the costs this process has observed — never summed "
+        "from the ledger, which holds every prior invocation of a resumable matrix and "
+        "would trip at $0 of new spend on a resume. A spawn that did not say all it spent "
+        "counts as the most it could have spent: its per-spawn cap, once for each attempt "
+        "it made. Where an arm's adapter enforces no cap there is no such figure, and the "
+        "run halts before the next trial (see --allow-unknown-cost). Because a trial's "
+        "cost is only known once it is paid, the realised total can exceed the rail by the "
+        "last trial's own ceiling. Resuming is safe: the ledger is the checkpoint, so a "
+        "halt costs nothing already bought.",
+    )
+    run_p.add_argument(
+        "--allow-unknown-cost",
+        action="store_true",
+        dest="allow_unknown_cost",
+        help="With --max-run-usd: where an arm's adapter enforces no per-spawn cap, go on "
+        "past a spawn that did not say all it spent. Only what it did say counts against "
+        "the ceiling, so you can end up spending more than USD. It changes nothing where "
+        "a cap is enforced.",
     )
 
     run_p.add_argument(
@@ -837,6 +850,7 @@ def run_matrix(
     index_cmd: str = "fathom index --write",
     repeats_per_cell: int | None = None,
     credential_store: Any | None = None,
+    allow_unknown_cost: bool = False,
 ) -> int:
     """Execute or plan a scenario matrix against a task bank.
 
@@ -860,6 +874,12 @@ def run_matrix(
     the loop print neither. When ``data_root`` is given and the rows this invocation
     appended left that root's committed ledger index stale, the summary adds one clause
     naming ``index_cmd`` as the command that refreshes it (:func:`_index_stale_clause`).
+
+    ``max_run_usd`` halts the matrix before the next trial once this invocation has spent
+    that much. A spawn of unknown cost counts against it as its per-spawn cap times the
+    attempts it made; where its adapter enforces no cap, the matrix halts before the next
+    trial unless ``allow_unknown_cost``. From the first unknown cost on, every printed total
+    says "at least".
 
     An arm that declares ``comparator`` runs after that arm, and a cell of it (task,
     repeat) is bought only once the comparator has a completed trial for the same cell, in
@@ -1127,6 +1147,31 @@ def run_matrix(
     # a ledger-sourced rail would trip at $0 of new spend on the second call — the same
     # shape as the per-spawn cap that read like a program rail and was not one.
     spent_usd = 0.0
+    # Whether a spawn's cost is missing from it, which makes it a floor.
+    spent_is_floor = False
+    # What counts against the ceiling beyond what was seen. The ledger keeps only the seen.
+    unseen_usd = 0.0
+    # The trial that left a cost nobody knows and no cap bounds.
+    unbounded: str | None = None
+
+    def _spent() -> str:
+        return f"{'at least ' if spent_is_floor else ''}${spent_usd:.2f}"
+
+    def _tally(sc: ResolvedScenario, task: Task, repeat: int, runs: Sequence[Any]) -> None:
+        from fathom.adapters.registry import ADAPTERS
+
+        nonlocal spent_usd, spent_is_floor, unseen_usd, unbounded
+        spec = ADAPTERS.get(sc.adapter)
+        for run_rec in runs:
+            spent_usd += run_rec.cost_usd_est
+            if run_rec.cost_source != "none":
+                continue
+            spent_is_floor = True
+            if spec is None or spec.enforces_spawn_cap:
+                cap = _trial_ceiling_usd(sc, task, max_budget_usd)
+                unseen_usd += max(cap * run_rec.attempts - run_rec.cost_usd_est, 0.0)
+            elif not allow_unknown_cost:
+                unbounded = f"{sc.name}/{task.id} r{repeat}"
 
     # --- Fixture integrity: the baseline every trial stages from must not move ---
     # An agent that reaches the task directory can edit fixtures/, writing a solution
@@ -1164,7 +1209,7 @@ def run_matrix(
             errored=errored,
             skipped=already_done,
             not_started=num_planned - completed - errored - blocked,
-            spent_usd=spent_usd,
+            spent=_spent(),
             resume_cmd=_resume,
             blocked=blocked if dependents else None,
             index_note=_index_stale_clause(data_root, _ledger_dir, completed + errored, index_cmd),
@@ -1174,7 +1219,7 @@ def run_matrix(
     def _progress(sc: ResolvedScenario, task: Task, repeat: int, status: str) -> None:
         print(
             f"trial done: {started}/{num_planned} {sc.name}/{task.id} r{repeat} {status} "
-            f"[${spent_usd:.2f}]",
+            f"[{_spent()}]",
             file=_out,
             flush=True,
         )
@@ -1190,11 +1235,26 @@ def run_matrix(
                 file=_out,
             )
             return _finish(EXIT_INFRASTRUCTURE)
-        if max_run_usd is not None and spent_usd >= max_run_usd:
+        if max_run_usd is not None and cents(spent_usd + unseen_usd) >= cents(max_run_usd):
+            if cents(unseen_usd):
+                reached = (
+                    f"{_spent()} spent this invocation, plus ${unseen_usd:.2f} counted for "
+                    f"costs not reported, against a ceiling of ${max_run_usd:.2f}"
+                )
+            else:
+                reached = f"{_spent()} of ${max_run_usd:.2f} spent this invocation"
             print(
-                f"run budget reached: ${spent_usd:.2f} of ${max_run_usd:.2f} spent this "
-                "invocation — halting before the next trial. Nothing already bought is "
-                "lost; re-invoke to continue from the ledger.",
+                f"run budget reached: {reached} — halting before the next trial. Nothing "
+                "already bought is lost; re-invoke to continue from the ledger.",
+                file=_out,
+            )
+            return _finish(EXIT_RUN_BUDGET)
+        if max_run_usd is not None and unbounded is not None:
+            print(
+                f"unknown cost: {unbounded} did not say all it spent, and its adapter "
+                "enforces no per-spawn cap to count against --max-run-usd — halting before "
+                "the next trial. Nothing already bought is lost; re-invoke to continue from "
+                "the ledger, with --allow-unknown-cost to go on past such costs.",
                 file=_out,
             )
             return _finish(EXIT_RUN_BUDGET)
@@ -1253,7 +1313,7 @@ def run_matrix(
                 # The ledger is skipped here on purpose (it is the resume checkpoint), but
                 # the spawn was still paid for — so the tally must see it, or the rail
                 # silently undercounts exactly on the path that halts a matrix.
-                spent_usd += sum(r.cost_usd_est for r in trial_result.runs)
+                _tally(sc, task, repeat, trial_result.runs)
                 detail = trial_result.detail or "infrastructure error (auth or usage limit)"
                 print(
                     f"infrastructure error: {detail} — stopping matrix",
@@ -1305,10 +1365,10 @@ def run_matrix(
                     verifier_data = vr.criteria
 
             # Append run records to ledger
+            _tally(sc, task, repeat, trial_result.runs)
             for run_rec in trial_result.runs:
                 from fathom.adapters.base import ExitStatus
 
-                spent_usd += run_rec.cost_usd_est
                 ledger_run = _ledger.RunRecord(
                     bank=bank.name,
                     task_id=task.id,
@@ -1436,7 +1496,7 @@ def _print_run_summary(
     errored: int,
     skipped: int,
     not_started: int,
-    spent_usd: float,
+    spent: str,
     resume_cmd: str,
     blocked: int | None = None,
     index_note: str | None = None,
@@ -1446,7 +1506,8 @@ def _print_run_summary(
     ``completed`` and ``errored`` are the trial rows this invocation appended; ``skipped``
     is what the ledger already held for the plan; ``not_started`` is the rest of the plan
     (a trial an infrastructure error stopped has no row, so it counts here and a resume
-    runs it). ``spent_usd`` is this invocation's observed spend, not the ledger's total.
+    runs it). ``spent`` is this invocation's observed spend as printed, not the ledger's
+    total.
     ``blocked`` counts the dependent cells whose comparator had no completed trial; it is
     printed only when an arm declares a comparator (``None`` otherwise), so a run without
     one prints the line it always did. ``index_note`` is the stale-index clause, printed
@@ -1457,7 +1518,7 @@ def _print_run_summary(
     print(
         f"run summary: ledger {ledger_path.resolve()}; completed {completed}, errored "
         f"{errored} this invocation; {blocked_part}skipped {skipped} (already done); not "
-        f"started {not_started}; spent ${spent_usd:.2f} this invocation; {index_part}"
+        f"started {not_started}; spent {spent} this invocation; {index_part}"
         f"resume: {resume_cmd}",
         file=out,
         flush=True,
@@ -1862,7 +1923,7 @@ def _resume_command(args: argparse.Namespace, spawn_cap: float | None) -> str:
     Rebuilt from the parsed *args*: the bank, ``--repeats``, and the flags that shaped
     what runs or what may be spent (``--scenarios-dir``, ``--tasks-dir``, ``--ledger-dir``,
     ``--tasks``, ``--include-holdout``, ``--interleave``, ``--max-spawn-usd``,
-    ``--max-run-usd``). A path
+    ``--max-run-usd``, ``--allow-unknown-cost``). A path
     option that is the data root's own default was not given, since :func:`_anchor_paths`
     has already filled it in, and is left out. ``--home`` leads the command when it was
     given, so the command means the same from any directory. ``--limit`` and the
@@ -1886,6 +1947,8 @@ def _resume_command(args: argparse.Namespace, spawn_cap: float | None) -> str:
         parts += ["--max-spawn-usd", f"{spawn_cap:g}"]
     if args.max_run_usd is not None:
         parts += ["--max-run-usd", f"{args.max_run_usd:g}"]
+    if getattr(args, "allow_unknown_cost", False):
+        parts.append("--allow-unknown-cost")
     return " ".join(parts)
 
 
@@ -2066,6 +2129,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             index_cmd=_index_command(args),
             repeats_per_cell=plan.repeats_per_cell,
             credential_store=credential_store,
+            allow_unknown_cost=getattr(args, "allow_unknown_cost", False),
         )
 
     # --- Run lock: one paid matrix per bank at a time (FATH-B53) --------------

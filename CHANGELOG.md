@@ -6,7 +6,34 @@ versions are not part of this repository's history. Tags start at 0.8.0.
 
 ## [Unreleased]
 
+A run with `--max-run-usd` can now halt earlier than it did, and for `opencode-cli` arms it halts
+at the first cost nobody knows unless `--allow-unknown-cost` is given.
+
+### Added
+
+- `fathom run --allow-unknown-cost`: with `--max-run-usd`, go on past a spawn of unknown cost
+  where the arm's adapter enforces no per-spawn cap. Only the known part counts against the
+  ceiling.
+
+### Changed
+
+- `fathom run --max-run-usd` counts a spawn of unknown cost (`cost_source = "none"`) as the most
+  it could have spent, its per-spawn cap for each attempt it made, where it counted only the part
+  that was reported (FATH-B103). Where the adapter enforces no cap (`opencode-cli`), the run halts
+  before the next trial, with exit 14. The ceiling is compared in whole cents, as smoke's is.
+- From the first unknown cost of an invocation on, the `trial done:` lines, the run summary and
+  the budget message say "at least" beside the amount spent.
+- `SMOKE SPEND` states the total of a run with a retried attempt, whose cost is now in it, where
+  it said "at least".
+
 ### Fixed
+
+- A `claude-cli` spawn that was tried more than once records the cost and tokens of every attempt,
+  where it recorded the last one's only; `models_seen` lists the models of all of them
+  (FATH-B103). When any attempt did not say what it spent, `cost_source` is `"none"` and the part
+  that was said stays in `cost_usd_est`.
+- `fathom smoke` fails "canary skill absent" when the control spawn printed no init event, where
+  an empty skill list passed it (FATH-B106).
 
 - `SMOKE SPEND` says "not reported" when a spawn ended without saying what it spent, where it
   printed the total with that spawn counted as USD 0.00: stopped before the first answer, killed

@@ -78,6 +78,9 @@ class RunRecord:
     cli_version: str = ""
     result_text: str = ""
     usage: dict[str, Any] = dataclasses.field(default_factory=dict)
+    # How many attempts the spawn made. Cost and tokens are those of all of them, and each
+    # ran under a per-spawn cap of its own.
+    attempts: int = 1
 
     @property
     def is_infrastructure(self) -> bool:
